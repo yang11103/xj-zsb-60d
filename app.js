@@ -826,7 +826,7 @@ const App = {
       html += `
         <div class="card ${this.ui.onlyHighlights ? 'only-hl' : ''}">
           <div class="lesson-head">
-            <div>
+            <div class="lesson-head-main">
               <div class="flex-gap">
                 <span class="pill ${subj === 'politics' ? 'pill-blue' : 'pill-teal'}">${this.esc(lesson.module)}</span>
                 <span class="pill ${lst.allDone ? 'pill-gold' : 'pill-ok'}">已会 ${lst.mastered}/${lst.total}</span>
@@ -866,8 +866,8 @@ const App = {
       `;
     } else {
       html += `
-        <div class="card" style="padding:10px 14px;display:flex;justify-content:space-between;align-items:center;">
-          <span style="font-weight:800;font-size:14px;color:var(--err);">📕 正在进行：${this.esc(round.title)}</span>
+        <div class="card" style="padding:10px 14px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <span style="font-weight:800;font-size:14px;color:var(--err);min-width:0;flex:1;">📕 正在进行：${this.esc(round.title)}</span>
           <button class="btn btn-outline btn-xs" onclick="App.ui.wrongModeActive=false;App.switchTab('review')">返回复习页</button>
         </div>
       `;
@@ -896,10 +896,10 @@ const App = {
             答对 <strong style="color:var(--text)">${round.correctCount} / ${round.items.length}</strong>（${acc}%）
             · 新点亮已会 <strong style="color:var(--warn)">${round.newlyMastered}</strong> 题
           </div>
-          <div style="display:inline-flex;align-items:center;gap:6px;padding:8px 16px;border-radius:999px;background:var(--gold-soft);color:#b45309;font-weight:800;font-size:14px;margin-bottom:18px;">
+          <div class="score-delta-pill">
             预估总分：${endScore}/300 ${delta > 0 ? `(本组 +${delta} 分!)` : ''}
           </div>
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+          <div class="form-grid-2" style="gap:10px;">
             <button class="btn btn-outline" onclick="App.switchTab('review')">去复习页看星图</button>
             <button class="btn ${this.ui.subject === 'chinese' ? 'btn-chi' : 'btn-primary'}" onclick="App.startAnotherRound()">再刷 15 题 →</button>
           </div>
@@ -932,7 +932,7 @@ const App = {
             <span class="pill ${item.isVariant ? 'pill-gold' : 'pill-blue'}">${this.esc(item.tag)}</span>
             ${item.module ? `<span class="pill">${this.esc(item.module)}</span>` : ''}
           </div>
-          <div class="flex-gap" style="font-size:11.5px;color:var(--muted);">
+          <div class="flex-gap" style="font-size:11.5px;color:var(--muted);white-space:nowrap;flex-shrink:0;">
             <span class="dots-3">${dotsHtml}</span>
             <span>${p.mastered ? '已会' : `熟练 ${p.streak}/3`}</span>
           </div>
@@ -956,7 +956,7 @@ const App = {
             return `
               <button class="${cls}" ${round.answered ? 'disabled' : ''} onclick="App.answerOption(${i})">
                 <span class="opt-key">${keys[i]}</span>
-                <span style="flex:1">${this.esc(opt)}</span>
+                <span style="flex:1;min-width:0;">${this.esc(opt)}</span>
               </button>
             `;
           }).join('')}
@@ -997,6 +997,7 @@ const App = {
     const scorePct = Math.min(1, ov.totalScore / 300);
     const dashOffset = circ * (1 - scorePct);
     const targetPct = Math.round((this.state.settings.targetScore || 240) / 300 * 100);
+    const targetLblPct = Math.min(82, Math.max(18, targetPct));
 
     // Build compact preview grid (first 96 tiles sampled evenly across both subjects)
     const allIds = [...this.banks.politics.questions.map((q) => q.id), ...this.banks.chinese.questions.map((q) => q.id)];
@@ -1039,7 +1040,7 @@ const App = {
           </div>
           <div class="hero-bar-lbls">
             <span>0 分</span>
-            <span class="hero-bar-lbl-target" style="left:${targetPct}%">▲ 目标 ${this.state.settings.targetScore || 240}</span>
+            <span class="hero-bar-lbl-target" style="left:${targetLblPct}%">▲ 目标 ${this.state.settings.targetScore || 240}</span>
             <span>300</span>
           </div>
         </div>
@@ -1059,7 +1060,7 @@ const App = {
       <!-- Visualized Mastery Star Matrix Entry Card -->
       <div class="card" style="cursor:pointer;" onclick="App.ui.matrixOpen=true;App.render()">
         <div class="row-between">
-          <div>
+          <div class="row-main">
             <div style="font-size:15.5px;font-weight:800;">✨ 知识点星图方格阵（已会模型）</div>
             <div style="font-size:12px;color:var(--muted);">每连对 3 次点亮一颗金格并自动归档 · 当前 ${ov.totalMastered}/${ov.totalQs}</div>
           </div>
@@ -1078,7 +1079,7 @@ const App = {
       <!-- Wrong Book (Sorted strictly by wrongCount DESC; auto-archives at 3/3) -->
       <div class="card">
         <div class="row-between" style="margin-bottom:8px;">
-          <div>
+          <div class="row-main">
             <div style="font-size:16px;font-weight:800;">📕 错题本（${wrongList.length} 题待消灭）</div>
             <div style="font-size:12px;color:var(--muted);">错得越多排越前 · 连续答对 3 次自动移出归档</div>
           </div>
@@ -1114,7 +1115,7 @@ const App = {
               </div>
               <div class="wrong-stem">${this.esc(q.stem)}</div>
               <div class="wrong-foot">
-                <span>${this.esc(q.module)}</span>
+                <span style="min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${this.esc(q.module)}</span>
                 <button class="btn btn-primary btn-xs" onclick="App.startWrongRound('${q.id}')">变式重练</button>
               </div>
             </div>
@@ -1134,7 +1135,7 @@ const App = {
           <div style="margin-top:10px;">
             ${archivedList.length === 0 ? `<div style="text-align:center;font-size:12.5px;color:var(--muted);padding:10px;">暂未有归档题目，答对 3 次后会自动出现在这里！</div>` : archivedList.slice(0, 30).map(({ q }) => `
               <div style="padding:8px 10px;border-bottom:1px solid var(--border);font-size:13px;display:flex;justify-content:space-between;gap:8px;align-items:center;">
-                <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">⭐ ${this.esc(q.stem)}</span>
+                <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">⭐ ${this.esc(q.stem)}</span>
                 <span class="pill pill-gold">已会</span>
               </div>
             `).join('')}
@@ -1170,7 +1171,7 @@ const App = {
 
     return `
       <div class="card">
-        <div class="row-between" style="margin-bottom:10px;">
+        <div class="row-between" style="margin-bottom:10px;flex-wrap:wrap;">
           <button class="btn btn-outline btn-xs" onclick="App.ui.matrixOpen=false;App.render()">← 返回复习</button>
           <span style="font-weight:800;font-size:15px;">✨ 星图方格阵（${ov.totalMastered}/${ov.totalQs} 已会）</span>
         </div>
@@ -1213,8 +1214,8 @@ const App = {
             const st = this.getLessonStats(subj, l.id);
             const active = l.id === this.ui.activeLessonId[subj];
             return `
-              <div onclick="App.selectLesson('${l.id}')" style="padding:11px 12px;margin-bottom:8px;border-radius:12px;border:1.5px solid ${active ? 'var(--primary)' : 'var(--border)'};background:${active ? 'var(--primary-soft)' : 'var(--surface-2)'};cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:8px;">
-                <div>
+              <div onclick="App.selectLesson('${l.id}')" class="lesson-pick-item ${active ? 'active' : ''}">
+                <div class="row-main">
                   <div style="font-weight:700;font-size:14px;">${this.esc(l.module)} · ${this.esc(l.title)}</div>
                   <div style="font-size:12px;color:var(--muted);">已会 ${st.mastered}/${st.total} 题 ${st.wrong ? `· 错题 ${st.wrong}` : ''}</div>
                 </div>
@@ -1240,7 +1241,7 @@ const App = {
             <button class="btn btn-outline btn-xs" onclick="App.closeModal()">关闭</button>
           </div>
 
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+          <div class="settings-top-grid">
             <div class="field">
               <label>60天开始日期（Day 1）</label>
               <input type="date" class="input" id="set-start" value="${s.startDate}" />
@@ -1270,12 +1271,12 @@ const App = {
             <div style="font-size:11.5px;color:var(--muted);margin-bottom:10px;">上次同步：${lastSync}</div>
           </div>
 
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px;">
+          <div class="form-grid-2" style="margin-bottom:10px;">
             <button class="btn btn-outline btn-sm" onclick="App.saveSettings(false)">保存设置</button>
             <button class="btn btn-primary btn-sm" onclick="App.saveSettings(true)">保存并立即同步</button>
           </div>
 
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;padding-top:10px;border-top:1px dashed var(--border);">
+          <div class="form-grid-2" style="padding-top:10px;border-top:1px dashed var(--border);">
             <button class="btn btn-soft btn-xs" onclick="App.exportJson()">⬇️ 导出备份</button>
             <label class="btn btn-soft btn-xs" style="cursor:pointer;">
               ⬆️ 导入备份
