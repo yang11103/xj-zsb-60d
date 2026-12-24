@@ -9,6 +9,8 @@ const STORAGE_KEY = 'xj_zsb_60d_state_v1';
 const GIST_FILENAME = 'xj-zsb-60d-sync.json';
 const MASTER_STREAK = 3;
 const ROUND_SIZE = 15;
+const GRADUATE_COOLDOWN_MS = 4 * 60 * 60 * 1000; // 2/3 -> 3/3 需间隔至少 4 小时复测
+const CONS_L1_COOLDOWN_MS = 10 * 60 * 1000;      // 1/3 -> 2/3 建议间隔至少 10 分钟
 
 const App = {
   banks: {
@@ -178,6 +180,7 @@ const App = {
       correct: 0,
       lastVariantIdx: -1,
       lastSeenAt: 0,
+      streak2At: 0,
       updatedAt: 0
     };
   },
@@ -333,13 +336,26 @@ const App = {
 
   getLessonStats(subj, lid) {
     const qs = this.banks[subj].questions.filter((q) => q.lessonId === lid);
-    let mastered = 0, wrong = 0;
+    let mastered = 0, readyCount = 0, wrong = 0;
     for (const q of qs) {
       const p = this.getProg(q.id);
-      if (p.mastered || p.streak >= MASTER_STREAK) mastered++;
-      else if (p.wrongCount > 0 && p.streak === 0) wrong++;
+      if (p.mastered || p.streak >= MASTER_STREAK) {
+        mastered++;
+        readyCount++;
+      } else if (p.streak >= 2) {
+        readyCount++;
+      } else if (p.wrongCount > 0 && p.streak === 0) {
+        wrong++;
+      }
     }
-    return { total: qs.length, mastered, wrong, allDone: qs.length > 0 && mastered === qs.length };
+    return {
+      total: qs.length,
+      mastered,
+      readyCount,
+      wrong,
+      allDone: qs.length > 0 && mastered === qs.length,
+      allReady: qs.length > 0 && readyCount === qs.length
+    };
   },
 
   pickNextLessonId(subj, afterLessonId) {
@@ -349,7 +365,12 @@ const App = {
       const idx = lessons.findIndex((l) => l.id === afterLessonId);
       if (idx !== -1) startIdx = (idx + 1) % lessons.length;
     }
-    // Prefer first unmastered lesson starting from startIdx
+    // Prefer first lesson that still has questions below 2/3 (not all waiting on 4h cooldown)
+    for (let i = 0; i < lessons.length; i++) {
+      const l = lessons[(startIdx + i) % lessons.length];
+      if (!this.getLessonStats(subj, l.id).allReady) return l.id;
+    }
+    // Fallback to first unmastered lesson
     for (let i = 0; i < lessons.length; i++) {
       const l = lessons[(startIdx + i) % lessons.length];
       if (!this.getLessonStats(subj, l.id).allDone) return l.id;
@@ -439,6 +460,7 @@ const App = {
       qid: baseQ.id,
       subject: this.qIndex[baseQ.id]?.subject || this.ui.subject,
       lessonId: baseQ.lessonId,
+      module: this.qIndex[baseQ.id]?.module || '',
       source: baseQ.source || '',
       aiGenerated: !!baseQ.aiGenerated,
       stem: chosen.stem,
@@ -456,73 +478,109 @@ const App = {
     if (!bank) return;
     const allQs = bank.questions;
     const activeLid = this.ui.activeLessonId[subj];
+    const now = Date.now();
     const pickedIds = new Set();
-    const pickedItems = [];
+    const frontLessonItems = [];
+    const tailMixItems = [];
     let cNew = 0, cWrong = 0, cCons = 0;
 
-    const addQ = (q, kind) => {
+    const isCooldownHeld2 = (p) => {
+      if (p.mastered || p.streak !== 2) return false;
+      const anchor = p.streak2At || p.lastSeenAt || 0;
+      return anchor > 0 && (now - anchor) < GRADUATE_COOLDOWN_MS;
+    };
+
+    const addTo = (bucket, q, kind, forceVariant = false) => {
       if (!q || pickedIds.has(q.id)) return false;
       pickedIds.add(q.id);
-      pickedItems.push({ ...this.makeDisplayItem(q, kind === 'wrong' || kind === 'cons'), kind });
+      bucket.push({ ...this.makeDisplayItem(q, forceVariant), kind });
       if (kind === 'new') cNew++;
       else if (kind === 'wrong') cWrong++;
       else cCons++;
       return true;
     };
 
-    // 1. Up to 3 Wrong-book throwbacks (highest wrongCount first)
+    // 1. Active lesson questions FIRST (趁热打铁先刷上方微课对应题！)
+    const activeLessonPool = allQs
+      .filter((q) => {
+        if (q.lessonId !== activeLid) return false;
+        const p = this.getProg(q.id);
+        return !p.mastered && !isCooldownHeld2(p);
+      })
+      .sort(() => Math.random() - 0.5);
+    for (const q of activeLessonPool) {
+      if (frontLessonItems.length >= 10) break;
+      const p = this.getProg(q.id);
+      const kind = p.attempts === 0 ? 'new' : (p.wrongCount > 0 && p.streak === 0 ? 'wrong' : 'cons');
+      addTo(frontLessonItems, q, kind, kind !== 'new');
+    }
+
+    // 2. Up to 3 Wrong-book throwbacks (highest wrongCount first, placed in tail)
     const wrongPool = allQs
       .filter((q) => {
+        if (pickedIds.has(q.id)) return false;
         const p = this.getProg(q.id);
-        return p.wrongCount > 0 && !p.mastered && p.streak < MASTER_STREAK;
+        return p.wrongCount > 0 && !p.mastered && p.streak < MASTER_STREAK && !isCooldownHeld2(p);
       })
       .sort((a, b) => this.getProg(b.id).wrongCount - this.getProg(a.id).wrongCount);
     for (const q of wrongPool.slice(0, 5).sort(() => Math.random() - 0.5)) {
-      if (cWrong >= 3) break;
-      addQ(q, 'wrong');
+      if (cWrong >= 3 || (frontLessonItems.length + tailMixItems.length) >= ROUND_SIZE) break;
+      addTo(tailMixItems, q, 'wrong', true);
     }
 
-    // 2. Up to 2-3 Consolidation throwbacks (streak 1 or 2, least recently seen first)
+    // 3. Up to 3 Consolidation throwbacks (due after cooldown)
     const consPool = allQs
       .filter((q) => {
+        if (pickedIds.has(q.id)) return false;
         const p = this.getProg(q.id);
-        return !p.mastered && (p.streak === 1 || p.streak === 2);
+        if (p.mastered) return false;
+        if (p.streak === 2) {
+          const anchor = p.streak2At || p.lastSeenAt || 0;
+          return (now - anchor) >= GRADUATE_COOLDOWN_MS;
+        }
+        if (p.streak === 1) {
+          return (now - (p.lastSeenAt || 0)) >= CONS_L1_COOLDOWN_MS;
+        }
+        return false;
       })
       .sort((a, b) => this.getProg(a.id).lastSeenAt - this.getProg(b.id).lastSeenAt);
     for (const q of consPool) {
-      if (cCons >= 3) break;
-      addQ(q, 'cons');
+      if (cCons >= 3 || (frontLessonItems.length + tailMixItems.length) >= ROUND_SIZE) break;
+      addTo(tailMixItems, q, 'cons', true);
     }
 
-    // 3. Fill remaining from active lesson unmastered questions first
-    const lessonNew = allQs
-      .filter((q) => q.lessonId === activeLid && !this.getProg(q.id).mastered)
+    // 4. Fill remaining with unmastered questions from active lesson first, then other lessons
+    const overflowSame = allQs
+      .filter((q) => q.lessonId === activeLid && !pickedIds.has(q.id) && !this.getProg(q.id).mastered && !isCooldownHeld2(this.getProg(q.id)))
       .sort(() => Math.random() - 0.5);
-    for (const q of lessonNew) {
-      if (pickedItems.length >= ROUND_SIZE) break;
-      addQ(q, 'new');
+    for (const q of overflowSame) {
+      if ((frontLessonItems.length + tailMixItems.length) >= ROUND_SIZE) break;
+      const p = this.getProg(q.id);
+      const kind = p.attempts === 0 ? 'new' : (p.wrongCount > 0 && p.streak === 0 ? 'wrong' : 'cons');
+      addTo(frontLessonItems, q, kind, kind !== 'new');
     }
 
-    // 4. Fill remaining from other unmastered lessons (auto-rotating forward!)
     const otherUnmastered = allQs
-      .filter((q) => !this.getProg(q.id).mastered && !pickedIds.has(q.id))
+      .filter((q) => !pickedIds.has(q.id) && !this.getProg(q.id).mastered && !isCooldownHeld2(this.getProg(q.id)))
       .sort((a, b) => this.getProg(a.id).attempts - this.getProg(b.id).attempts);
     for (const q of otherUnmastered) {
-      if (pickedItems.length >= ROUND_SIZE) break;
-      addQ(q, 'new');
+      if ((frontLessonItems.length + tailMixItems.length) >= ROUND_SIZE) break;
+      addTo(tailMixItems, q, 'new', false);
     }
 
-    // 5. If almost everything is mastered, pull random mastered questions to keep sharpness
-    if (pickedItems.length < ROUND_SIZE) {
+    // 5. Fallback: cooldown-held unmastered or mastered items so round stays full
+    if ((frontLessonItems.length + tailMixItems.length) < ROUND_SIZE) {
       const rest = allQs.filter((q) => !pickedIds.has(q.id)).sort(() => Math.random() - 0.5);
       for (const q of rest) {
-        if (pickedItems.length >= ROUND_SIZE) break;
-        addQ(q, 'cons');
+        if ((frontLessonItems.length + tailMixItems.length) >= ROUND_SIZE) break;
+        addTo(tailMixItems, q, 'cons', true);
       }
     }
 
-    // Lightly shuffle so wrong/consolidation throwbacks are interleaved naturally!
-    pickedItems.sort(() => Math.random() - 0.5);
+    // Shuffle within each bucket so active lesson ALWAYS comes first!
+    frontLessonItems.sort(() => Math.random() - 0.5);
+    tailMixItems.sort(() => Math.random() - 0.5);
+    const pickedItems = [...frontLessonItems, ...tailMixItems];
 
     this.ui.rounds[subj] = {
       title: `当日 ${bank.title} 15 题`,
@@ -531,6 +589,7 @@ const App = {
       index: 0,
       chosenIdx: null,
       answered: false,
+      cooldownHeld: false,
       correctCount: 0,
       newlyMastered: 0,
       startScore: this.calcOverall().totalScore,
@@ -609,20 +668,49 @@ const App = {
     const ok = idx === item.answerIndex;
     round.answered = true;
     round.chosenIdx = idx;
+    round.cooldownHeld = false;
 
     const now = Date.now();
     const prev = this.getProg(item.qid);
-    const nextStreak = ok ? Math.min(MASTER_STREAK, prev.streak + 1) : 0;
-    const justMastered = ok && !prev.mastered && nextStreak >= MASTER_STREAK;
+    let nextStreak = 0;
+    let mastered = false;
+    let streak2At = 0;
+    let justMastered = false;
+
+    if (ok) {
+      if (prev.mastered) {
+        nextStreak = MASTER_STREAK;
+        mastered = true;
+        streak2At = prev.streak2At || now;
+      } else if (prev.streak < 2) {
+        nextStreak = prev.streak + 1;
+        mastered = false;
+        streak2At = nextStreak === 2 ? now : 0;
+      } else {
+        const anchor = prev.streak2At || prev.lastSeenAt || 0;
+        if (anchor > 0 && (now - anchor) < GRADUATE_COOLDOWN_MS) {
+          nextStreak = 2;
+          mastered = false;
+          streak2At = anchor;
+          round.cooldownHeld = true;
+        } else {
+          nextStreak = MASTER_STREAK;
+          mastered = true;
+          streak2At = anchor || now;
+          justMastered = true;
+        }
+      }
+    }
 
     this.state.progress[item.qid] = {
       streak: nextStreak,
-      mastered: ok ? (prev.mastered || nextStreak >= MASTER_STREAK) : false,
+      mastered,
       wrongCount: ok ? prev.wrongCount : (prev.wrongCount + 1),
       attempts: prev.attempts + 1,
       correct: prev.correct + (ok ? 1 : 0),
       lastVariantIdx: item.variantIdx,
       lastSeenAt: now,
+      streak2At,
       updatedAt: now
     };
 
@@ -646,10 +734,11 @@ const App = {
     round.index++;
     round.answered = false;
     round.chosenIdx = null;
-    // Auto-rotate lesson if the active lesson just reached 100% mastered
+    round.cooldownHeld = false;
+    // Auto-rotate lesson if active lesson is all mastered or all waiting at >= 2/3 cooldown
     if (!round.isWrongRound && round.index >= round.items.length) {
       const st = this.getLessonStats(this.ui.subject, this.ui.activeLessonId[this.ui.subject]);
-      if (st.allDone) {
+      if (st.allDone || st.allReady) {
         this.ui.activeLessonId[this.ui.subject] = this.pickNextLessonId(this.ui.subject, this.ui.activeLessonId[this.ui.subject]);
       }
     }
@@ -661,7 +750,7 @@ const App = {
       this.ui.wrongModeActive = false;
     }
     const st = this.getLessonStats(this.ui.subject, this.ui.activeLessonId[this.ui.subject]);
-    if (st.allDone) {
+    if (st.allDone || st.allReady) {
       this.ui.activeLessonId[this.ui.subject] = this.pickNextLessonId(this.ui.subject, this.ui.activeLessonId[this.ui.subject]);
     }
     this.buildRound(this.ui.subject);
@@ -841,6 +930,7 @@ const App = {
             <span style="font-weight:800;font-size:13.5px;">第 ${round.index + 1} / ${round.items.length} 题</span>
             ${kindPill}
             <span class="pill ${item.isVariant ? 'pill-gold' : 'pill-blue'}">${this.esc(item.tag)}</span>
+            ${item.module ? `<span class="pill">${this.esc(item.module)}</span>` : ''}
           </div>
           <div class="flex-gap" style="font-size:11.5px;color:var(--muted);">
             <span class="dots-3">${dotsHtml}</span>
@@ -875,7 +965,11 @@ const App = {
         ${round.answered ? (() => {
           const isOk = round.chosenIdx === item.answerIndex;
           const statusMsg = isOk
-            ? (p.mastered ? '🎉 连续答对 3 次，已归档到「已会」！' : `熟练度 +1（当前 ${p.streak}/3）`)
+            ? (p.mastered
+                ? '🎉 已归档到「已会」！'
+                : (round.cooldownHeld
+                    ? '⏳ 已稳在 2/3！隔 4 小时复测再对即归档「已会」'
+                    : `熟练度 +1（当前 ${p.streak}/3）`))
             : '已收进错题本，后续会用变式再考你';
           return `
             <div class="feedback-box ${isOk ? 'ok' : 'err'}">
@@ -1167,7 +1261,10 @@ const App = {
               <input type="password" class="input" id="set-token" placeholder="粘贴 Token..." value="${this.escAttr(cfg.token)}" />
             </div>
             <div class="field">
-              <label>Gist ID（首次留空，自动查找/创建）</label>
+              <div class="row-between" style="margin-bottom:4px;">
+                <label style="margin:0;">Gist ID（首次留空，自动查找/创建）</label>
+                ${cfg.gistId ? `<button class="btn btn-soft btn-xs" type="button" onclick="navigator.clipboard?.writeText('${this.escAttr(cfg.gistId)}').then(()=>App.showToast('已复制 Gist ID'))">复制ID</button>` : ''}
+              </div>
               <input type="text" class="input" id="set-gist" placeholder="留空即可" value="${this.escAttr(cfg.gistId)}" />
             </div>
             <div style="font-size:11.5px;color:var(--muted);margin-bottom:10px;">上次同步：${lastSync}</div>
@@ -1261,7 +1358,7 @@ const App = {
       let gistId = this.state.syncConfig.gistId;
       let remote = null;
       if (!gistId) {
-        const res = await fetch('https://api.github.com/gists?per_page=50', { headers });
+        const res = await fetch('https://api.github.com/gists?per_page=100', { headers });
         if (!res.ok) throw new Error('Token 无效或缺少 gist 权限');
         const list = await res.json();
         const hit = list.find((g) => g.files && g.files[GIST_FILENAME]);
