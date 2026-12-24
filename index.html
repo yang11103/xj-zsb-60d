@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#2563eb" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="60天冲刺" />
+  <title>专升本 60 天轻冲刺 · 学习与复习</title>
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <!-- Compact Top Header -->
+    <header class="topbar">
+      <div class="brand" onclick="App.switchTab('learn')">
+        <div class="brand-badge">60</div>
+        <div class="brand-text">
+          <div class="brand-name">专升本轻冲刺</div>
+          <div class="brand-sub" id="hdr-meta">Day 1 / 60 · 目标 240+</div>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <button class="sync-chip" id="sync-chip" onclick="App.openSettingsModal()" title="云端同步与设置">
+          <span class="dot" id="sync-dot"></span>
+          <span id="sync-text">本地</span>
+        </button>
+        <button class="icon-btn" id="theme-toggle" onclick="App.toggleTheme()" title="深浅色切换">🌙</button>
+        <button class="icon-btn" onclick="App.openSettingsModal()" title="设置与云同步">⚙️</button>
+      </div>
+    </header>
+
+    <!-- Main Dynamic Content -->
+    <main class="content" id="main-view">
+      <div class="card center-pad">正在加载 60 天刷题题库…</div>
+    </main>
+
+    <!-- Minimal 2-Tab Bottom Bar -->
+    <nav class="bottom-bar" aria-label="主导航">
+      <button class="tab-btn active" data-tab="learn" onclick="App.switchTab('learn')">
+        <span class="tab-ico">📖</span>
+        <span class="tab-lbl">学习</span>
+      </button>
+      <button class="tab-btn" data-tab="review" onclick="App.switchTab('review')">
+        <span class="tab-ico">🏆</span>
+        <span class="tab-lbl">复习</span>
+        <span class="tab-dot-badge" id="wrong-badge" style="display:none">0</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Toast / Modal Roots -->
+  <div id="toast-root"></div>
+  <div id="modal-root"></div>
+
+  <script src="./data/content-bundle.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

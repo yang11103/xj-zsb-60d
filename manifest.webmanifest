@@ -1,0 +1,25 @@
+{
+  "name": "专升本60天轻冲刺",
+  "short_name": "60天冲刺",
+  "description": "新疆专升本60天碎片化刷题背题版（学习+复习双页极简设计），支持离线与Gist云端同步。",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#f5f7fb",
+  "theme_color": "#2563eb",
+  "icons": [
+    {
+      "src": "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 192 192'><rect width='192' height='192' rx='44' fill='%232563eb'/><text x='96' y='118' font-family='sans-serif' font-size='76' font-weight='bold' fill='white' text-anchor='middle'>60</text></svg>",
+      "sizes": "192x192",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'><rect width='512' height='512' rx='116' fill='%232563eb'/><text x='256' y='318' font-family='sans-serif' font-size='210' font-weight='bold' fill='white' text-anchor='middle'>60</text></svg>",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

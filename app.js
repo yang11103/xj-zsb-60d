@@ -1,0 +1,1362 @@
+/* ==========================================================================
+   专升本 60 天轻冲刺 · 双页极简复习应用 (app.js)
+   仅 2 个界面：「学习」（彩色重点微课 + 当日15题）｜「复习」（预估300分 + 星图方格阵 + 错题本）
+   规则：3级熟练度 -> 自动归档「已会」｜每组15题智能穿插新题/错题/巩固｜选项随机打乱+变式防背字母
+   同步：GitHub 私有 Gist 独立文件 (xj-zsb-60d-sync.json) 按时间戳合并，不干扰旧版网站
+   ========================================================================== */
+
+const STORAGE_KEY = 'xj_zsb_60d_state_v1';
+const GIST_FILENAME = 'xj-zsb-60d-sync.json';
+const MASTER_STREAK = 3;
+const ROUND_SIZE = 15;
+
+const App = {
+  banks: {
+    politics: null,
+    chinese: null
+  },
+  qIndex: {}, // qid -> { ...q, subject, lessonTitle, module }
+
+  state: {
+    settings: {
+      startDate: '2026-12-25',
+      examDate: '2027-02-22',
+      targetScore: 240,
+      theme: 'light',
+      updatedAt: 0
+    },
+    // qid -> { streak: 0..3, mastered: bool, wrongCount: int, attempts: int, correct: int, lastVariantIdx: int, lastSeenAt: ms, updatedAt: ms }
+    progress: {},
+    // "YYYY-MM-DD" -> { count: int, updatedAt: ms }
+    dailyLogs: {},
+    // Local only (never pushed to Gist)
+    syncConfig: {
+      token: '',
+      gistId: '',
+      lastSyncAt: 0,
+      pendingPush: false
+    }
+  },
+
+  ui: {
+    tab: 'learn',         // 'learn' | 'review'
+    subject: 'politics',  // 'politics' | 'chinese'
+    activeLessonId: { politics: null, chinese: null },
+    lessonCollapsed: false,
+    onlyHighlights: false,
+    // Current inline 15-question round per subject (or wrong-book round)
+    rounds: {
+      politics: null,
+      chinese: null,
+      wrong: null
+    },
+    wrongModeActive: false,
+    showArchived: false,
+    wrongFilterSubj: 'all', // 'all' | 'politics' | 'chinese'
+    matrixOpen: false,
+    matrixFilter: 'all',    // 'all' | 'mastered' | 'learning' | 'wrong' | 'unseen'
+    matrixSubj: 'all'       // 'all' | 'politics' | 'chinese'
+  },
+
+  syncTimer: null,
+  toastTimer: null,
+
+  async init() {
+    this.loadLocal();
+    this.applyTheme();
+    await this.loadBanks();
+    this.indexAllQuestions();
+    this.ensureActiveLessons();
+    this.ensureRound(this.ui.subject);
+    this.updateHeader();
+    this.render();
+    this.registerSW();
+    this.setupSyncListeners();
+    if (this.state.syncConfig.token && navigator.onLine) {
+      this.syncGist(false);
+    }
+  },
+
+  /* ---------------- Persistence & Timestamp Merge ---------------- */
+  loadLocal() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        this.state = this.mergeState(this.state, parsed);
+        if (parsed.syncConfig) {
+          this.state.syncConfig = { ...this.state.syncConfig, ...parsed.syncConfig };
+        }
+      }
+    } catch (e) {
+      console.warn('loadLocal failed:', e);
+    }
+  },
+
+  saveLocal(push = true) {
+    try {
+      if (push && this.state.syncConfig.token) {
+        this.state.syncConfig.pendingPush = true;
+      }
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(this.state));
+      this.updateHeader();
+      if (push && this.state.syncConfig.token) {
+        this.scheduleSync();
+      }
+    } catch (e) {
+      console.warn('saveLocal failed:', e);
+    }
+  },
+
+  mergeState(base, inc) {
+    if (!inc) return base;
+    const out = JSON.parse(JSON.stringify(base));
+    if (inc.settings && (inc.settings.updatedAt || 0) >= (out.settings.updatedAt || 0)) {
+      out.settings = { ...out.settings, ...inc.settings };
+    }
+    for (const k of ['progress', 'dailyLogs']) {
+      const sm = inc[k] || {};
+      const dm = out[k] || {};
+      for (const [id, rec] of Object.entries(sm)) {
+        if (!dm[id] || (rec.updatedAt || 0) >= (dm[id].updatedAt || 0)) {
+          dm[id] = rec;
+        }
+      }
+      out[k] = dm;
+    }
+    return out;
+  },
+
+  /* ---------------- Bank Loading ---------------- */
+  async loadBanks() {
+    if (location.protocol === 'http:' || location.protocol === 'https:') {
+      try {
+        const [pRes, cRes] = await Promise.all([
+          fetch('./data/politics-bank.json'),
+          fetch('./data/chinese-bank.json')
+        ]);
+        if (pRes.ok && cRes.ok) {
+          this.banks.politics = await pRes.json();
+          this.banks.chinese = await cRes.json();
+          return;
+        }
+      } catch (_) {}
+    }
+    if (window.__BANK_BUNDLE__) {
+      this.banks.politics = window.__BANK_BUNDLE__.politics;
+      this.banks.chinese = window.__BANK_BUNDLE__.chinese;
+      return;
+    }
+    throw new Error('题库加载失败');
+  },
+
+  indexAllQuestions() {
+    this.qIndex = {};
+    for (const subj of ['politics', 'chinese']) {
+      const bank = this.banks[subj];
+      if (!bank) continue;
+      const lMap = {};
+      bank.lessons.forEach((l) => (lMap[l.id] = l));
+      bank.questions.forEach((q) => {
+        const l = lMap[q.lessonId];
+        this.qIndex[q.id] = {
+          ...q,
+          subject: subj,
+          lessonTitle: l ? l.title : '',
+          module: l ? l.module : ''
+        };
+      });
+    }
+  },
+
+  getProg(qid) {
+    return this.state.progress[qid] || {
+      streak: 0,
+      mastered: false,
+      wrongCount: 0,
+      attempts: 0,
+      correct: 0,
+      lastVariantIdx: -1,
+      lastSeenAt: 0,
+      updatedAt: 0
+    };
+  },
+
+  /* ---------------- Day & Score Calculation ---------------- */
+  todayKey() {
+    const d = new Date();
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  },
+
+  getPlanDay() {
+    const start = new Date((this.state.settings.startDate || '2026-12-25') + 'T00:00:00');
+    const now = new Date();
+    const diff = Math.floor((now - start) / 86400000) + 1;
+    if (diff < 1) return { day: 1, preStart: true, daysLeft: Math.max(1, Math.ceil((start - now) / 86400000)) };
+    return { day: Math.min(60, diff), preStart: false, daysLeft: 0 };
+  },
+
+  calcSubjectScore(subj) {
+    const bank = this.banks[subj];
+    if (!bank || !bank.questions.length) {
+      return { score: 0, mastered: 0, learning: 0, wrong: 0, unseen: 0, total: 0 };
+    }
+    let weight = 0, mastered = 0, learning = 0, wrong = 0, unseen = 0;
+    for (const q of bank.questions) {
+      const p = this.state.progress[q.id];
+      if (!p || p.attempts === 0) {
+        unseen++;
+        continue;
+      }
+      if (p.mastered || p.streak >= MASTER_STREAK) {
+        mastered++;
+        weight += 1;
+      } else if (p.streak === 2) {
+        learning++;
+        weight += 0.68;
+      } else if (p.streak === 1) {
+        learning++;
+        weight += 0.36;
+      } else {
+        wrong++;
+        weight += 0.05;
+      }
+    }
+    const score = Math.min(150, Math.round((weight / bank.questions.length) * 150));
+    return { score, mastered, learning, wrong, unseen, total: bank.questions.length };
+  },
+
+  calcOverall() {
+    const pol = this.calcSubjectScore('politics');
+    const chi = this.calcSubjectScore('chinese');
+    const totalScore = pol.score + chi.score;
+    const totalMastered = pol.mastered + chi.mastered;
+    const totalQs = pol.total + chi.total;
+    const totalActiveWrong = Object.entries(this.state.progress)
+      .filter(([qid, p]) => this.qIndex[qid] && p.wrongCount > 0 && !p.mastered && p.streak < MASTER_STREAK).length;
+    const totalArchived = Object.entries(this.state.progress)
+      .filter(([qid, p]) => this.qIndex[qid] && (p.mastered || p.streak >= MASTER_STREAK)).length;
+    const todayCount = this.state.dailyLogs[this.todayKey()]?.count || 0;
+
+    let rank = '🌱 备考萌新', msg = '上班抽空刷 15 题，分数就会稳稳往上跳！';
+    if (totalScore >= 270) { rank = '👑 考场王者'; msg = '太强了！已稳超目标 240+，考前保持手感即可！'; }
+    else if (totalScore >= 240) { rank = '🎯 已达标 240+'; msg = '恭喜达标！继续巩固错题，稳稳拿下心仪本科！'; }
+    else if (totalScore >= 180) { rank = '🔥 稳步逼近'; msg = '已经甩开大部分人了，再点亮几组核心考点就能破 240！'; }
+    else if (totalScore >= 120) { rank = '⚡ 蓄力进阶'; msg = '节奏很赞！每天 15 分钟碎片刷题，复利效应很快显现。'; }
+    else if (totalScore >= 60) { rank = '🚀 起步加速'; msg = '开局漂亮！做过的题都会反复变式考你，越刷越顺。'; }
+
+    return { pol, chi, totalScore, totalMastered, totalQs, totalActiveWrong, totalArchived, todayCount, rank, msg };
+  },
+
+  /* ---------------- Theme & Header ---------------- */
+  applyTheme() {
+    const t = this.state.settings.theme || 'light';
+    document.documentElement.setAttribute('data-theme', t);
+    const btn = document.getElementById('theme-toggle');
+    if (btn) btn.textContent = t === 'dark' ? '☀️' : '🌙';
+  },
+
+  toggleTheme() {
+    this.state.settings.theme = this.state.settings.theme === 'dark' ? 'light' : 'dark';
+    this.state.settings.updatedAt = Date.now();
+    this.applyTheme();
+    this.saveLocal();
+  },
+
+  updateHeader() {
+    const plan = this.getPlanDay();
+    const ov = this.calcOverall();
+    const meta = document.getElementById('hdr-meta');
+    if (meta) {
+      meta.textContent = plan.preStart
+        ? `明日开启 Day 1 · 预估 ${ov.totalScore}/300`
+        : `Day ${plan.day} / 60 · 预估 ${ov.totalScore}/300`;
+    }
+    const wb = document.getElementById('wrong-badge');
+    if (wb) {
+      if (ov.totalActiveWrong > 0) {
+        wb.style.display = 'inline-flex';
+        wb.textContent = ov.totalActiveWrong > 99 ? '99+' : String(ov.totalActiveWrong);
+      } else {
+        wb.style.display = 'none';
+      }
+    }
+    const chip = document.getElementById('sync-chip');
+    const txt = document.getElementById('sync-text');
+    if (chip && txt) {
+      chip.classList.remove('synced', 'pending');
+      if (!this.state.syncConfig.token) {
+        txt.textContent = '本地';
+      } else if (this.state.syncConfig.pendingPush || !navigator.onLine) {
+        chip.classList.add('pending');
+        txt.textContent = navigator.onLine ? '待同步' : '离线';
+      } else {
+        chip.classList.add('synced');
+        txt.textContent = '已同步';
+      }
+    }
+  },
+
+  showToast(msg) {
+    const root = document.getElementById('toast-root');
+    if (!root) return;
+    root.innerHTML = `<div class="toast">${this.esc(msg)}</div>`;
+    if (this.toastTimer) clearTimeout(this.toastTimer);
+    this.toastTimer = setTimeout(() => { root.innerHTML = ''; }, 2000);
+  },
+
+  switchTab(tab) {
+    this.ui.tab = tab;
+    if (tab === 'learn') this.ui.wrongModeActive = false;
+    document.querySelectorAll('.tab-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.tab === tab);
+    });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    this.render();
+  },
+
+  /* ---------------- Active Lesson Auto-Rotation ---------------- */
+  ensureActiveLessons() {
+    for (const subj of ['politics', 'chinese']) {
+      const bank = this.banks[subj];
+      if (!bank || !bank.lessons.length) continue;
+      const curId = this.ui.activeLessonId[subj];
+      const curOk = curId && bank.lessons.some((l) => l.id === curId);
+      if (!curOk) {
+        this.ui.activeLessonId[subj] = this.pickNextLessonId(subj, null);
+      }
+    }
+  },
+
+  getLessonStats(subj, lid) {
+    const qs = this.banks[subj].questions.filter((q) => q.lessonId === lid);
+    let mastered = 0, wrong = 0;
+    for (const q of qs) {
+      const p = this.getProg(q.id);
+      if (p.mastered || p.streak >= MASTER_STREAK) mastered++;
+      else if (p.wrongCount > 0 && p.streak === 0) wrong++;
+    }
+    return { total: qs.length, mastered, wrong, allDone: qs.length > 0 && mastered === qs.length };
+  },
+
+  pickNextLessonId(subj, afterLessonId) {
+    const lessons = this.banks[subj].lessons;
+    let startIdx = 0;
+    if (afterLessonId) {
+      const idx = lessons.findIndex((l) => l.id === afterLessonId);
+      if (idx !== -1) startIdx = (idx + 1) % lessons.length;
+    }
+    // Prefer first unmastered lesson starting from startIdx
+    for (let i = 0; i < lessons.length; i++) {
+      const l = lessons[(startIdx + i) % lessons.length];
+      if (!this.getLessonStats(subj, l.id).allDone) return l.id;
+    }
+    return lessons[startIdx].id;
+  },
+
+  rotateLesson() {
+    const subj = this.ui.subject;
+    const nextId = this.pickNextLessonId(subj, this.ui.activeLessonId[subj]);
+    this.ui.activeLessonId[subj] = nextId;
+    this.ui.lessonCollapsed = false;
+    this.ui.wrongModeActive = false;
+    this.buildRound(subj);
+    this.render();
+    this.showToast('已切换到下一组微课与对应 15 题');
+  },
+
+  selectLesson(lid) {
+    const subj = this.ui.subject;
+    this.ui.activeLessonId[subj] = lid;
+    this.ui.lessonCollapsed = false;
+    this.ui.wrongModeActive = false;
+    this.buildRound(subj);
+    this.closeModal();
+    this.render();
+  },
+
+  switchSubject(subj) {
+    this.ui.subject = subj;
+    this.ui.wrongModeActive = false;
+    this.ensureRound(subj);
+    this.render();
+  },
+
+  /* ---------------- Smart 15-Question Round Builder (New + Wrong + Consolidation + Variant + Shuffle) ---------------- */
+  ensureRound(subj) {
+    if (!this.ui.rounds[subj]) {
+      this.buildRound(subj);
+    }
+  },
+
+  makeDisplayItem(baseQ, forceVariant = false) {
+    const prog = this.getProg(baseQ.id);
+    const variants = baseQ.variants || [];
+    let chosen = {
+      stem: baseQ.stem,
+      options: baseQ.options,
+      answerIndex: baseQ.answerIndex,
+      tip: baseQ.tip,
+      tag: baseQ.tag || '原题',
+      isVariant: false,
+      variantIdx: -1
+    };
+
+    // Use variant on repeat (when seen before or wrong before or forced) if available
+    const shouldTryVariant = variants.length > 0 && (forceVariant || prog.attempts > 0 || prog.wrongCount > 0);
+    if (shouldTryVariant) {
+      // Alternate between original and variants so it's never identical twice in a row
+      const nextIdx = (prog.lastVariantIdx + 1) % (variants.length + 1);
+      if (nextIdx < variants.length) {
+        const v = variants[nextIdx];
+        chosen = {
+          stem: v.stem,
+          options: v.options,
+          answerIndex: v.answerIndex,
+          tip: v.tip || baseQ.tip,
+          tag: v.tag || '变式',
+          isVariant: true,
+          variantIdx: nextIdx
+        };
+      }
+    }
+
+    // Shuffle options unless it's a 2-option true/false fixed pair
+    const order = chosen.options.map((_, i) => i);
+    if (chosen.options.length > 2) {
+      for (let i = order.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [order[i], order[j]] = [order[j], order[i]];
+      }
+    }
+    const shuffledOptions = order.map((idx) => chosen.options[idx]);
+    const newAnsIdx = order.indexOf(chosen.answerIndex);
+
+    return {
+      qid: baseQ.id,
+      subject: this.qIndex[baseQ.id]?.subject || this.ui.subject,
+      lessonId: baseQ.lessonId,
+      source: baseQ.source || '',
+      aiGenerated: !!baseQ.aiGenerated,
+      stem: chosen.stem,
+      options: shuffledOptions,
+      answerIndex: newAnsIdx,
+      tip: chosen.tip,
+      tag: chosen.tag,
+      isVariant: chosen.isVariant,
+      variantIdx: chosen.variantIdx
+    };
+  },
+
+  buildRound(subj) {
+    const bank = this.banks[subj];
+    if (!bank) return;
+    const allQs = bank.questions;
+    const activeLid = this.ui.activeLessonId[subj];
+    const pickedIds = new Set();
+    const pickedItems = [];
+    let cNew = 0, cWrong = 0, cCons = 0;
+
+    const addQ = (q, kind) => {
+      if (!q || pickedIds.has(q.id)) return false;
+      pickedIds.add(q.id);
+      pickedItems.push({ ...this.makeDisplayItem(q, kind === 'wrong' || kind === 'cons'), kind });
+      if (kind === 'new') cNew++;
+      else if (kind === 'wrong') cWrong++;
+      else cCons++;
+      return true;
+    };
+
+    // 1. Up to 3 Wrong-book throwbacks (highest wrongCount first)
+    const wrongPool = allQs
+      .filter((q) => {
+        const p = this.getProg(q.id);
+        return p.wrongCount > 0 && !p.mastered && p.streak < MASTER_STREAK;
+      })
+      .sort((a, b) => this.getProg(b.id).wrongCount - this.getProg(a.id).wrongCount);
+    for (const q of wrongPool.slice(0, 5).sort(() => Math.random() - 0.5)) {
+      if (cWrong >= 3) break;
+      addQ(q, 'wrong');
+    }
+
+    // 2. Up to 2-3 Consolidation throwbacks (streak 1 or 2, least recently seen first)
+    const consPool = allQs
+      .filter((q) => {
+        const p = this.getProg(q.id);
+        return !p.mastered && (p.streak === 1 || p.streak === 2);
+      })
+      .sort((a, b) => this.getProg(a.id).lastSeenAt - this.getProg(b.id).lastSeenAt);
+    for (const q of consPool) {
+      if (cCons >= 3) break;
+      addQ(q, 'cons');
+    }
+
+    // 3. Fill remaining from active lesson unmastered questions first
+    const lessonNew = allQs
+      .filter((q) => q.lessonId === activeLid && !this.getProg(q.id).mastered)
+      .sort(() => Math.random() - 0.5);
+    for (const q of lessonNew) {
+      if (pickedItems.length >= ROUND_SIZE) break;
+      addQ(q, 'new');
+    }
+
+    // 4. Fill remaining from other unmastered lessons (auto-rotating forward!)
+    const otherUnmastered = allQs
+      .filter((q) => !this.getProg(q.id).mastered && !pickedIds.has(q.id))
+      .sort((a, b) => this.getProg(a.id).attempts - this.getProg(b.id).attempts);
+    for (const q of otherUnmastered) {
+      if (pickedItems.length >= ROUND_SIZE) break;
+      addQ(q, 'new');
+    }
+
+    // 5. If almost everything is mastered, pull random mastered questions to keep sharpness
+    if (pickedItems.length < ROUND_SIZE) {
+      const rest = allQs.filter((q) => !pickedIds.has(q.id)).sort(() => Math.random() - 0.5);
+      for (const q of rest) {
+        if (pickedItems.length >= ROUND_SIZE) break;
+        addQ(q, 'cons');
+      }
+    }
+
+    // Lightly shuffle so wrong/consolidation throwbacks are interleaved naturally!
+    pickedItems.sort(() => Math.random() - 0.5);
+
+    this.ui.rounds[subj] = {
+      title: `当日 ${bank.title} 15 题`,
+      isWrongRound: false,
+      items: pickedItems,
+      index: 0,
+      chosenIdx: null,
+      answered: false,
+      correctCount: 0,
+      newlyMastered: 0,
+      startScore: this.calcOverall().totalScore,
+      comp: { cNew, cWrong, cCons }
+    };
+  },
+
+  startWrongRound(singleQid = null) {
+    let qs = [];
+    if (singleQid && this.qIndex[singleQid]) {
+      qs = [this.qIndex[singleQid]];
+    } else {
+      qs = this.getWrongList().slice(0, ROUND_SIZE).map((x) => x.q);
+    }
+    if (!qs.length) return this.showToast('当前没有待消灭的错题 🎉');
+
+    this.ui.rounds.wrong = {
+      title: singleQid ? '单题变式重练' : `错题专项回炉（${qs.length}题）`,
+      isWrongRound: true,
+      items: qs.map((q) => ({ ...this.makeDisplayItem(q, true), kind: 'wrong' })),
+      index: 0,
+      chosenIdx: null,
+      answered: false,
+      correctCount: 0,
+      newlyMastered: 0,
+      startScore: this.calcOverall().totalScore,
+      comp: { cNew: 0, cWrong: qs.length, cCons: 0 }
+    };
+    this.ui.tab = 'learn';
+    this.ui.wrongModeActive = true;
+    document.querySelectorAll('.tab-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.tab === 'learn');
+    });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    this.render();
+  },
+
+  getWrongList() {
+    const arr = [];
+    for (const [qid, p] of Object.entries(this.state.progress)) {
+      const q = this.qIndex[qid];
+      if (!q) continue;
+      if (p.wrongCount > 0 && !p.mastered && p.streak < MASTER_STREAK) {
+        if (this.ui.wrongFilterSubj === 'all' || q.subject === this.ui.wrongFilterSubj) {
+          arr.push({ q, p });
+        }
+      }
+    }
+    // Sort: wrongCount DESC, then streak ASC (错得越多排越前!)
+    arr.sort((a, b) => (b.p.wrongCount - a.p.wrongCount) || (a.p.streak - b.p.streak));
+    return arr;
+  },
+
+  getArchivedList() {
+    const arr = [];
+    for (const [qid, p] of Object.entries(this.state.progress)) {
+      const q = this.qIndex[qid];
+      if (q && (p.mastered || p.streak >= MASTER_STREAK)) {
+        arr.push({ q, p });
+      }
+    }
+    arr.sort((a, b) => (b.p.updatedAt || 0) - (a.p.updatedAt || 0));
+    return arr;
+  },
+
+  /* ---------------- Answering & 3-Level Mastery Update ---------------- */
+  getActiveRound() {
+    if (this.ui.wrongModeActive && this.ui.rounds.wrong) return this.ui.rounds.wrong;
+    return this.ui.rounds[this.ui.subject];
+  },
+
+  answerOption(idx) {
+    const round = this.getActiveRound();
+    if (!round || round.answered) return;
+    const item = round.items[round.index];
+    const ok = idx === item.answerIndex;
+    round.answered = true;
+    round.chosenIdx = idx;
+
+    const now = Date.now();
+    const prev = this.getProg(item.qid);
+    const nextStreak = ok ? Math.min(MASTER_STREAK, prev.streak + 1) : 0;
+    const justMastered = ok && !prev.mastered && nextStreak >= MASTER_STREAK;
+
+    this.state.progress[item.qid] = {
+      streak: nextStreak,
+      mastered: ok ? (prev.mastered || nextStreak >= MASTER_STREAK) : false,
+      wrongCount: ok ? prev.wrongCount : (prev.wrongCount + 1),
+      attempts: prev.attempts + 1,
+      correct: prev.correct + (ok ? 1 : 0),
+      lastVariantIdx: item.variantIdx,
+      lastSeenAt: now,
+      updatedAt: now
+    };
+
+    const tk = this.todayKey();
+    const curLog = this.state.dailyLogs[tk] || { count: 0, updatedAt: 0 };
+    this.state.dailyLogs[tk] = { count: curLog.count + 1, updatedAt: now };
+
+    if (ok) round.correctCount++;
+    if (justMastered) {
+      round.newlyMastered++;
+      this.showToast('🎉 已点亮归档进「已会」星图！');
+    }
+
+    this.saveLocal();
+    this.render();
+  },
+
+  nextQuestion() {
+    const round = this.getActiveRound();
+    if (!round) return;
+    round.index++;
+    round.answered = false;
+    round.chosenIdx = null;
+    // Auto-rotate lesson if the active lesson just reached 100% mastered
+    if (!round.isWrongRound && round.index >= round.items.length) {
+      const st = this.getLessonStats(this.ui.subject, this.ui.activeLessonId[this.ui.subject]);
+      if (st.allDone) {
+        this.ui.activeLessonId[this.ui.subject] = this.pickNextLessonId(this.ui.subject, this.ui.activeLessonId[this.ui.subject]);
+      }
+    }
+    this.render();
+  },
+
+  startAnotherRound() {
+    if (this.ui.wrongModeActive) {
+      this.ui.wrongModeActive = false;
+    }
+    const st = this.getLessonStats(this.ui.subject, this.ui.activeLessonId[this.ui.subject]);
+    if (st.allDone) {
+      this.ui.activeLessonId[this.ui.subject] = this.pickNextLessonId(this.ui.subject, this.ui.activeLessonId[this.ui.subject]);
+    }
+    this.buildRound(this.ui.subject);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    this.render();
+  },
+
+  /* ---------------- Rendering ---------------- */
+  render() {
+    const root = document.getElementById('main-view');
+    if (!root) return;
+    if (this.ui.tab === 'learn') {
+      root.innerHTML = this.renderLearnTab();
+    } else {
+      root.innerHTML = this.ui.matrixOpen ? this.renderMatrixView() : this.renderReviewTab();
+    }
+  },
+
+  renderSemanticText(point) {
+    // Replace keywords with 4-color highlight spans without double-replacing inside tags
+    const text = point.text || '';
+    const h = point.h || {};
+    const pairs = [];
+    for (const c of ['r', 'y', 'b', 'g']) {
+      for (const kw of (h[c] || [])) {
+        if (kw) pairs.push({ kw, c });
+      }
+    }
+    if (!pairs.length) return this.esc(text);
+    // Longer keywords first to avoid partial overlap
+    pairs.sort((a, b) => b.kw.length - a.kw.length);
+    let result = this.esc(text);
+    const placeholders = [];
+    for (const { kw, c } of pairs) {
+      const ekw = this.esc(kw);
+      if (result.includes(ekw)) {
+        const token = `\x00HL${placeholders.length}\x00`;
+        placeholders.push(`<span class="hl-${c}">${ekw}</span>`);
+        result = result.split(ekw).join(token);
+      }
+    }
+    for (let i = 0; i < placeholders.length; i++) {
+      result = result.split(`\x00HL${i}\x00`).join(placeholders[i]);
+    }
+    return result;
+  },
+
+  renderLearnTab() {
+    const ov = this.calcOverall();
+    const subj = this.ui.subject;
+    const bank = this.banks[subj];
+    const isWrong = this.ui.wrongModeActive;
+    const lesson = bank.lessons.find((l) => l.id === this.ui.activeLessonId[subj]) || bank.lessons[0];
+    const lst = this.getLessonStats(subj, lesson.id);
+    const round = this.getActiveRound();
+
+    // Subject Switcher (top)
+    let html = `
+      <div class="subj-switch">
+        <button class="subj-btn pol ${!isWrong && subj === 'politics' ? 'active' : ''}" onclick="App.switchSubject('politics')">
+          <div class="s-top"><span>🚩 政治</span><span>${ov.pol.score}/150分</span></div>
+          <div class="s-sub">已会 ${ov.pol.mastered}/${ov.pol.total} 题 · 错题 ${ov.pol.wrong}</div>
+        </button>
+        <button class="subj-btn chi ${!isWrong && subj === 'chinese' ? 'active' : ''}" onclick="App.switchSubject('chinese')">
+          <div class="s-top"><span>📚 语文</span><span>${ov.chi.score}/150分</span></div>
+          <div class="s-sub">已会 ${ov.chi.mastered}/${ov.chi.total} 题 · 错题 ${ov.chi.wrong}</div>
+        </button>
+      </div>
+    `;
+
+    // Micro-Lesson Card (hidden only in wrong-book single focus mode)
+    if (!isWrong) {
+      html += `
+        <div class="card ${this.ui.onlyHighlights ? 'only-hl' : ''}">
+          <div class="lesson-head">
+            <div>
+              <div class="flex-gap">
+                <span class="pill ${subj === 'politics' ? 'pill-blue' : 'pill-teal'}">${this.esc(lesson.module)}</span>
+                <span class="pill ${lst.allDone ? 'pill-gold' : 'pill-ok'}">已会 ${lst.mastered}/${lst.total}</span>
+                ${ov.todayCount > 0 ? `<span class="pill">今日已刷 ${ov.todayCount} 题</span>` : ''}
+              </div>
+              <h2 class="lesson-title">${this.esc(lesson.title)}</h2>
+            </div>
+            <div class="lesson-actions">
+              <button class="btn btn-soft btn-xs" onclick="App.openLessonPicker()">选课</button>
+              <button class="btn btn-soft btn-xs" onclick="App.rotateLesson()">换一节</button>
+            </div>
+          </div>
+
+          <div class="flex-gap" style="margin-bottom:8px;">
+            <button class="btn ${this.ui.onlyHighlights ? 'btn-primary' : 'btn-outline'} btn-xs" onclick="App.ui.onlyHighlights=!App.ui.onlyHighlights;App.render()">
+              ${this.ui.onlyHighlights ? '✓ 只看重点' : '只看重点'}
+            </button>
+            <button class="btn btn-outline btn-xs" onclick="App.ui.lessonCollapsed=!App.ui.lessonCollapsed;App.render()">
+              ${this.ui.lessonCollapsed ? '展开学习内容 ▾' : '收起背题 ▴'}
+            </button>
+          </div>
+
+          ${this.ui.lessonCollapsed ? '' : `
+            <div class="legend-strip">
+              <span class="hl-b">蓝·核心题眼</span>
+              <span class="hl-r">红·易错陷阱</span>
+              <span class="hl-y">黄·时间数字</span>
+              <span class="hl-g">绿·秒记口诀</span>
+            </div>
+            <div class="point-list">
+              ${lesson.points.map((pt) => `<div class="point-row ${subj === 'chinese' ? 'chi' : ''}">${this.renderSemanticText(pt)}</div>`).join('')}
+            </div>
+            ${lesson.mnemonic ? `<div class="mini-box mnemonic">💡 秒记口诀：${this.esc(lesson.mnemonic)}</div>` : ''}
+            ${lesson.pitfall ? `<div class="mini-box pitfall">⚠️ 避坑提醒：${this.esc(lesson.pitfall)}</div>` : ''}
+          `}
+        </div>
+      `;
+    } else {
+      html += `
+        <div class="card" style="padding:10px 14px;display:flex;justify-content:space-between;align-items:center;">
+          <span style="font-weight:800;font-size:14px;color:var(--err);">📕 正在进行：${this.esc(round.title)}</span>
+          <button class="btn btn-outline btn-xs" onclick="App.ui.wrongModeActive=false;App.switchTab('review')">返回复习页</button>
+        </div>
+      `;
+    }
+
+    // Inline 15-Question Drill Card (right below study content!)
+    html += this.renderInlineRound(round);
+    return html;
+  },
+
+  renderInlineRound(round) {
+    if (!round || !round.items.length) {
+      return `<div class="card center-pad">暂无可刷题目</div>`;
+    }
+
+    // Finished state
+    if (round.index >= round.items.length) {
+      const acc = Math.round((round.correctCount / round.items.length) * 100);
+      const endScore = this.calcOverall().totalScore;
+      const delta = endScore - (round.startScore || endScore);
+      return `
+        <div class="card" style="text-align:center;padding:26px 16px;">
+          <div style="font-size:44px;margin-bottom:6px;">${acc >= 80 ? '🎉' : '💪'}</div>
+          <h3 style="margin:0 0 6px;font-size:18px;">${round.isWrongRound ? '错题回炉完成！' : '本组 15 题打卡完成！'}</h3>
+          <div style="font-size:13.5px;color:var(--muted);margin-bottom:14px;">
+            答对 <strong style="color:var(--text)">${round.correctCount} / ${round.items.length}</strong>（${acc}%）
+            · 新点亮已会 <strong style="color:var(--warn)">${round.newlyMastered}</strong> 题
+          </div>
+          <div style="display:inline-flex;align-items:center;gap:6px;padding:8px 16px;border-radius:999px;background:var(--gold-soft);color:#b45309;font-weight:800;font-size:14px;margin-bottom:18px;">
+            预估总分：${endScore}/300 ${delta > 0 ? `(本组 +${delta} 分!)` : ''}
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+            <button class="btn btn-outline" onclick="App.switchTab('review')">去复习页看星图</button>
+            <button class="btn ${this.ui.subject === 'chinese' ? 'btn-chi' : 'btn-primary'}" onclick="App.startAnotherRound()">再刷 15 题 →</button>
+          </div>
+        </div>
+      `;
+    }
+
+    const item = round.items[round.index];
+    const p = this.getProg(item.qid);
+    const pct = Math.round(((round.index + (round.answered ? 1 : 0)) / round.items.length) * 100);
+    const keys = ['A', 'B', 'C', 'D'];
+
+    const dotsHtml = [0, 1, 2].map((i) => {
+      if (p.mastered || p.streak >= MASTER_STREAK) return '<span class="m-dot gold"></span>';
+      if (i < p.streak) return '<span class="m-dot on"></span>';
+      if (p.wrongCount > 0 && p.streak === 0 && i === 0) return '<span class="m-dot err"></span>';
+      return '<span class="m-dot"></span>';
+    }).join('');
+
+    const kindPill = item.kind === 'wrong'
+      ? `<span class="pill pill-err">🔁 错题回炉</span>`
+      : (item.kind === 'cons' ? `<span class="pill pill-warn">⚡ 巩固抽考</span>` : `<span class="pill pill-ok">新学考点</span>`);
+
+    return `
+      <div class="card">
+        <div class="quiz-meta-bar">
+          <div class="flex-gap">
+            <span style="font-weight:800;font-size:13.5px;">第 ${round.index + 1} / ${round.items.length} 题</span>
+            ${kindPill}
+            <span class="pill ${item.isVariant ? 'pill-gold' : 'pill-blue'}">${this.esc(item.tag)}</span>
+          </div>
+          <div class="flex-gap" style="font-size:11.5px;color:var(--muted);">
+            <span class="dots-3">${dotsHtml}</span>
+            <span>${p.mastered ? '已会' : `熟练 ${p.streak}/3`}</span>
+          </div>
+        </div>
+        <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
+        ${!round.isWrongRound && round.index === 0 ? `
+          <div style="font-size:11.5px;color:var(--muted);margin-top:6px;">
+            本组配比：新题 ${round.comp.cNew} · 错题回炉 ${round.comp.cWrong} · 巩固 ${round.comp.cCons}（选项每次自动乱序）
+          </div>
+        ` : ''}
+
+        <div class="q-stem">${this.esc(item.stem)}</div>
+
+        <div>
+          ${item.options.map((opt, i) => {
+            let cls = 'opt-btn';
+            if (round.answered) {
+              if (i === item.answerIndex) cls += ' correct';
+              else if (i === round.chosenIdx) cls += ' wrong';
+            }
+            return `
+              <button class="${cls}" ${round.answered ? 'disabled' : ''} onclick="App.answerOption(${i})">
+                <span class="opt-key">${keys[i]}</span>
+                <span style="flex:1">${this.esc(opt)}</span>
+              </button>
+            `;
+          }).join('')}
+        </div>
+
+        ${round.answered ? (() => {
+          const isOk = round.chosenIdx === item.answerIndex;
+          const statusMsg = isOk
+            ? (p.mastered ? '🎉 连续答对 3 次，已归档到「已会」！' : `熟练度 +1（当前 ${p.streak}/3）`)
+            : '已收进错题本，后续会用变式再考你';
+          return `
+            <div class="feedback-box ${isOk ? 'ok' : 'err'}">
+              <div class="fb-title" style="color:${isOk ? 'var(--ok)' : 'var(--err)'}">
+                <span>${isOk ? '✅ 答对了！' : `❌ 答错了 · 应选 ${keys[item.answerIndex]}`}</span>
+                <span style="font-size:11.5px;font-weight:700;">${statusMsg}</span>
+              </div>
+              <div>${this.esc(item.tip)}</div>
+              ${item.source ? `<div style="font-size:11px;color:var(--muted);margin-top:4px;">来源：${this.esc(item.source)}</div>` : ''}
+            </div>
+            <button class="btn ${this.ui.subject === 'chinese' && !round.isWrongRound ? 'btn-chi' : 'btn-primary'} btn-block" style="margin-top:12px;padding:13px;" onclick="App.nextQuestion()">
+              ${round.index + 1 < round.items.length ? '下一题 →' : '查看本组成绩与涨分 →'}
+            </button>
+          `;
+        })() : ''}
+      </div>
+    `;
+  },
+
+  /* ---------------- TAB 2: REVIEW (预估分数进度 + 星图方格阵入口 + 错题本) ---------------- */
+  renderReviewTab() {
+    const ov = this.calcOverall();
+    const plan = this.getPlanDay();
+    const circ = 2 * Math.PI * 40;
+    const scorePct = Math.min(1, ov.totalScore / 300);
+    const dashOffset = circ * (1 - scorePct);
+    const targetPct = Math.round((this.state.settings.targetScore || 240) / 300 * 100);
+
+    // Build compact preview grid (first 96 tiles sampled evenly across both subjects)
+    const allIds = [...this.banks.politics.questions.map((q) => q.id), ...this.banks.chinese.questions.map((q) => q.id)];
+    const step = Math.max(1, allIds.length / 96);
+    const previewCells = [];
+    for (let i = 0; i < 96 && Math.floor(i * step) < allIds.length; i++) {
+      const qid = allIds[Math.floor(i * step)];
+      previewCells.push(`<span class="m-cell ${this.cellStatusClass(qid)}"></span>`);
+    }
+
+    const wrongList = this.getWrongList();
+    const archivedList = this.getArchivedList();
+
+    return `
+      <!-- Top Emotional-Value Estimated Score Hero Card -->
+      <div class="card score-hero">
+        <div class="score-top">
+          <div class="ring-wrap">
+            <svg viewBox="0 0 96 96">
+              <circle cx="48" cy="48" r="40" fill="none" stroke="rgba(255,255,255,0.22)" stroke-width="8"></circle>
+              <circle cx="48" cy="48" r="40" fill="none" stroke="#fde047" stroke-width="8" stroke-linecap="round"
+                stroke-dasharray="${circ.toFixed(1)}" stroke-dashoffset="${dashOffset.toFixed(1)}"></circle>
+            </svg>
+            <div class="ring-center">
+              <div class="ring-score">${ov.totalScore}</div>
+              <div class="ring-max">满分 300</div>
+            </div>
+          </div>
+          <div class="score-right">
+            <div class="rank-tag">${ov.rank} · ${plan.preStart ? '明日 Day 1' : `Day ${plan.day}/60`}</div>
+            <div class="score-msg">${ov.msg}</div>
+            <div class="score-sub">今日已刷 ${ov.todayCount} 题 · 已点亮「已会」${ov.totalMastered} / ${ov.totalQs} 题</div>
+          </div>
+        </div>
+
+        <div class="hero-bar-wrap">
+          <div class="hero-bar">
+            <div class="hero-bar-fill" style="width:${Math.round(scorePct * 100)}%"></div>
+            <div class="hero-bar-target" style="left:${targetPct}%"></div>
+          </div>
+          <div class="hero-bar-lbls">
+            <span>0 分</span>
+            <span class="hero-bar-lbl-target" style="left:${targetPct}%">▲ 目标 ${this.state.settings.targetScore || 240}</span>
+            <span>300</span>
+          </div>
+        </div>
+
+        <div class="dual-bars">
+          <div>
+            <div class="row-between" style="margin-bottom:4px;"><span>🚩 政治预估</span><strong>${ov.pol.score} / 150</strong></div>
+            <div class="hero-bar" style="height:6px;"><div class="hero-bar-fill" style="width:${Math.round(ov.pol.score/150*100)}%;background:#93c5fd;"></div></div>
+          </div>
+          <div>
+            <div class="row-between" style="margin-bottom:4px;"><span>📚 语文预估</span><strong>${ov.chi.score} / 150</strong></div>
+            <div class="hero-bar" style="height:6px;"><div class="hero-bar-fill" style="width:${Math.round(ov.chi.score/150*100)}%;background:#5eead4;"></div></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Visualized Mastery Star Matrix Entry Card -->
+      <div class="card" style="cursor:pointer;" onclick="App.ui.matrixOpen=true;App.render()">
+        <div class="row-between">
+          <div>
+            <div style="font-size:15.5px;font-weight:800;">✨ 知识点星图方格阵（已会模型）</div>
+            <div style="font-size:12px;color:var(--muted);">每连对 3 次点亮一颗金格并自动归档 · 当前 ${ov.totalMastered}/${ov.totalQs}</div>
+          </div>
+          <span class="btn btn-soft btn-xs">展开全部 ›</span>
+        </div>
+        <div class="matrix-preview">${previewCells.join('')}</div>
+        <div class="flex-gap" style="font-size:11px;color:var(--muted);">
+          <span><span class="m-cell s-mastered" style="display:inline-block;width:9px;height:9px;vertical-align:middle"></span> 已会</span>
+          <span><span class="m-cell s-l2" style="display:inline-block;width:9px;height:9px;vertical-align:middle"></span> 2/3</span>
+          <span><span class="m-cell s-l1" style="display:inline-block;width:9px;height:9px;vertical-align:middle"></span> 1/3</span>
+          <span><span class="m-cell s-wrong" style="display:inline-block;width:9px;height:9px;vertical-align:middle"></span> 错题</span>
+          <span><span class="m-cell s-unseen" style="display:inline-block;width:9px;height:9px;vertical-align:middle"></span> 未学</span>
+        </div>
+      </div>
+
+      <!-- Wrong Book (Sorted strictly by wrongCount DESC; auto-archives at 3/3) -->
+      <div class="card">
+        <div class="row-between" style="margin-bottom:8px;">
+          <div>
+            <div style="font-size:16px;font-weight:800;">📕 错题本（${wrongList.length} 题待消灭）</div>
+            <div style="font-size:12px;color:var(--muted);">错得越多排越前 · 连续答对 3 次自动移出归档</div>
+          </div>
+          <button class="btn btn-err btn-xs" ${wrongList.length ? '' : 'disabled style="opacity:0.45"'} onclick="App.startWrongRound()">专项刷错题</button>
+        </div>
+
+        <div class="flex-gap" style="margin-bottom:10px;">
+          <button class="btn ${this.ui.wrongFilterSubj === 'all' ? 'btn-primary' : 'btn-outline'} btn-xs" onclick="App.ui.wrongFilterSubj='all';App.render()">全部</button>
+          <button class="btn ${this.ui.wrongFilterSubj === 'politics' ? 'btn-primary' : 'btn-outline'} btn-xs" onclick="App.ui.wrongFilterSubj='politics';App.render()">政治</button>
+          <button class="btn ${this.ui.wrongFilterSubj === 'chinese' ? 'btn-chi' : 'btn-outline'} btn-xs" onclick="App.ui.wrongFilterSubj='chinese';App.render()">语文</button>
+        </div>
+
+        ${wrongList.length === 0 ? `
+          <div style="text-align:center;padding:24px 12px;color:var(--muted);font-size:13.5px;">
+            🎊 错题本干干净净！去「学习」页继续刷 15 题吧。
+          </div>
+        ` : wrongList.slice(0, 40).map(({ q, p }) => {
+          const profLabel = p.streak === 0 ? '待攻克 0/3' : `巩固中 ${p.streak}/3`;
+          const profClass = p.streak === 0 ? 'pill-err' : (p.streak === 1 ? 'pill-warn' : 'pill-ok');
+          return `
+            <div class="wrong-item">
+              <div class="wrong-top">
+                <div class="flex-gap">
+                  <span class="pill ${q.subject === 'politics' ? 'pill-blue' : 'pill-teal'}">${q.subject === 'politics' ? '政治' : '语文'}</span>
+                  <span class="pill pill-err">错 ${p.wrongCount} 次</span>
+                  <span class="pill ${profClass}">${profLabel}</span>
+                </div>
+                <span class="dots-3">
+                  <span class="m-dot ${p.streak >= 1 ? 'on' : 'err'}"></span>
+                  <span class="m-dot ${p.streak >= 2 ? 'on' : ''}"></span>
+                  <span class="m-dot ${p.streak >= 3 ? 'gold' : ''}"></span>
+                </span>
+              </div>
+              <div class="wrong-stem">${this.esc(q.stem)}</div>
+              <div class="wrong-foot">
+                <span>${this.esc(q.module)}</span>
+                <button class="btn btn-primary btn-xs" onclick="App.startWrongRound('${q.id}')">变式重练</button>
+              </div>
+            </div>
+          `;
+        }).join('')}
+
+        ${wrongList.length > 40 ? `<div style="text-align:center;font-size:12px;color:var(--muted);padding:6px;">仅展示最需优先消灭的前 40 题，避免界面臃肿。</div>` : ''}
+
+        <!-- Collapsed Archive Toggle -->
+        <div style="border-top:1px dashed var(--border);margin-top:10px;padding-top:10px;text-align:center;">
+          <button class="btn btn-soft btn-sm btn-block" onclick="App.ui.showArchived=!App.ui.showArchived;App.render()">
+            ${this.ui.showArchived ? '收起' : '查看'}已归档到「已会」（${archivedList.length} 题）
+          </button>
+        </div>
+
+        ${this.ui.showArchived ? `
+          <div style="margin-top:10px;">
+            ${archivedList.length === 0 ? `<div style="text-align:center;font-size:12.5px;color:var(--muted);padding:10px;">暂未有归档题目，答对 3 次后会自动出现在这里！</div>` : archivedList.slice(0, 30).map(({ q }) => `
+              <div style="padding:8px 10px;border-bottom:1px solid var(--border);font-size:13px;display:flex;justify-content:space-between;gap:8px;align-items:center;">
+                <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">⭐ ${this.esc(q.stem)}</span>
+                <span class="pill pill-gold">已会</span>
+              </div>
+            `).join('')}
+          </div>
+        ` : ''}
+      </div>
+    `;
+  },
+
+  cellStatusClass(qid) {
+    const p = this.state.progress[qid];
+    if (!p || p.attempts === 0) return 's-unseen';
+    if (p.mastered || p.streak >= MASTER_STREAK) return 's-mastered';
+    if (p.streak === 2) return 's-l2';
+    if (p.streak === 1) return 's-l1';
+    return 's-wrong';
+  },
+
+  renderMatrixView() {
+    const ov = this.calcOverall();
+    const list = [];
+    for (const subj of ['politics', 'chinese']) {
+      if (this.ui.matrixSubj !== 'all' && this.ui.matrixSubj !== subj) continue;
+      for (const q of this.banks[subj].questions) {
+        const cls = this.cellStatusClass(q.id);
+        if (this.ui.matrixFilter === 'mastered' && cls !== 's-mastered') continue;
+        if (this.ui.matrixFilter === 'learning' && cls !== 's-l1' && cls !== 's-l2') continue;
+        if (this.ui.matrixFilter === 'wrong' && cls !== 's-wrong') continue;
+        if (this.ui.matrixFilter === 'unseen' && cls !== 's-unseen') continue;
+        list.push({ q, cls });
+      }
+    }
+
+    return `
+      <div class="card">
+        <div class="row-between" style="margin-bottom:10px;">
+          <button class="btn btn-outline btn-xs" onclick="App.ui.matrixOpen=false;App.render()">← 返回复习</button>
+          <span style="font-weight:800;font-size:15px;">✨ 星图方格阵（${ov.totalMastered}/${ov.totalQs} 已会）</span>
+        </div>
+
+        <div class="flex-gap" style="margin-bottom:8px;">
+          <button class="btn ${this.ui.matrixSubj === 'all' ? 'btn-primary' : 'btn-outline'} btn-xs" onclick="App.ui.matrixSubj='all';App.render()">全部科目</button>
+          <button class="btn ${this.ui.matrixSubj === 'politics' ? 'btn-primary' : 'btn-outline'} btn-xs" onclick="App.ui.matrixSubj='politics';App.render()">政治</button>
+          <button class="btn ${this.ui.matrixSubj === 'chinese' ? 'btn-chi' : 'btn-outline'} btn-xs" onclick="App.ui.matrixSubj='chinese';App.render()">语文</button>
+        </div>
+
+        <div class="flex-gap" style="margin-bottom:10px;">
+          <button class="btn ${this.ui.matrixFilter === 'all' ? 'btn-soft' : 'btn-outline'} btn-xs" onclick="App.ui.matrixFilter='all';App.render()">全部</button>
+          <button class="btn ${this.ui.matrixFilter === 'mastered' ? 'btn-soft' : 'btn-outline'} btn-xs" onclick="App.ui.matrixFilter='mastered';App.render()">🟡 已会</button>
+          <button class="btn ${this.ui.matrixFilter === 'learning' ? 'btn-soft' : 'btn-outline'} btn-xs" onclick="App.ui.matrixFilter='learning';App.render()">🟢 巩固中</button>
+          <button class="btn ${this.ui.matrixFilter === 'wrong' ? 'btn-soft' : 'btn-outline'} btn-xs" onclick="App.ui.matrixFilter='wrong';App.render()">🔴 错题</button>
+          <button class="btn ${this.ui.matrixFilter === 'unseen' ? 'btn-soft' : 'btn-outline'} btn-xs" onclick="App.ui.matrixFilter='unseen';App.render()">⚪ 未学</button>
+        </div>
+
+        <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">当前筛选 ${list.length} 格（点击任意格子可立即重练该题）：</div>
+        <div class="matrix-full">
+          ${list.map(({ q, cls }) => `<button class="m-cell ${cls}" title="${this.esc(q.stem)}" onclick="App.startWrongRound('${q.id}')"></button>`).join('')}
+        </div>
+      </div>
+    `;
+  },
+
+  /* ---------------- Modals: Lesson Picker & Settings / Cloud Sync ---------------- */
+  openLessonPicker() {
+    const subj = this.ui.subject;
+    const bank = this.banks[subj];
+    const root = document.getElementById('modal-root');
+    root.innerHTML = `
+      <div class="modal-backdrop" onclick="if(event.target===this)App.closeModal()">
+        <div class="modal-sheet">
+          <div class="modal-head">
+            <h3 class="modal-title">选择${bank.title}微课单元</h3>
+            <button class="btn btn-outline btn-xs" onclick="App.closeModal()">关闭</button>
+          </div>
+          ${bank.lessons.map((l) => {
+            const st = this.getLessonStats(subj, l.id);
+            const active = l.id === this.ui.activeLessonId[subj];
+            return `
+              <div onclick="App.selectLesson('${l.id}')" style="padding:11px 12px;margin-bottom:8px;border-radius:12px;border:1.5px solid ${active ? 'var(--primary)' : 'var(--border)'};background:${active ? 'var(--primary-soft)' : 'var(--surface-2)'};cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                <div>
+                  <div style="font-weight:700;font-size:14px;">${this.esc(l.module)} · ${this.esc(l.title)}</div>
+                  <div style="font-size:12px;color:var(--muted);">已会 ${st.mastered}/${st.total} 题 ${st.wrong ? `· 错题 ${st.wrong}` : ''}</div>
+                </div>
+                <span class="pill ${st.allDone ? 'pill-gold' : (active ? 'pill-blue' : '')}">${st.allDone ? '★ 通关' : (active ? '当前' : '切换')}</span>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </div>
+    `;
+  },
+
+  openSettingsModal() {
+    const cfg = this.state.syncConfig;
+    const s = this.state.settings;
+    const lastSync = cfg.lastSyncAt ? new Date(cfg.lastSyncAt).toLocaleString() : '尚未同步';
+    const root = document.getElementById('modal-root');
+    root.innerHTML = `
+      <div class="modal-backdrop" onclick="if(event.target===this)App.closeModal()">
+        <div class="modal-sheet">
+          <div class="modal-head">
+            <h3 class="modal-title">⚙️ 设置与云端同步</h3>
+            <button class="btn btn-outline btn-xs" onclick="App.closeModal()">关闭</button>
+          </div>
+
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+            <div class="field">
+              <label>60天开始日期（Day 1）</label>
+              <input type="date" class="input" id="set-start" value="${s.startDate}" />
+            </div>
+            <div class="field">
+              <label>目标总分（满分300）</label>
+              <input type="number" class="input" id="set-target" min="150" max="300" value="${s.targetScore}" />
+            </div>
+          </div>
+
+          <div style="border-top:1px dashed var(--border);margin:8px 0 12px;padding-top:12px;">
+            <div style="font-weight:800;font-size:14px;margin-bottom:6px;">☁️ GitHub 私有 Gist 双端自动同步</div>
+            <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">
+              只需填一次带 <code>gist</code> 权限的 GitHub Token。本新版使用独立文件名 <code>${GIST_FILENAME}</code>，不会和旧网站进度冲突！
+            </div>
+            <div class="field">
+              <label>GitHub Token (ghp_...)</label>
+              <input type="password" class="input" id="set-token" placeholder="粘贴 Token..." value="${this.escAttr(cfg.token)}" />
+            </div>
+            <div class="field">
+              <label>Gist ID（首次留空，自动查找/创建）</label>
+              <input type="text" class="input" id="set-gist" placeholder="留空即可" value="${this.escAttr(cfg.gistId)}" />
+            </div>
+            <div style="font-size:11.5px;color:var(--muted);margin-bottom:10px;">上次同步：${lastSync}</div>
+          </div>
+
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px;">
+            <button class="btn btn-outline btn-sm" onclick="App.saveSettings(false)">保存设置</button>
+            <button class="btn btn-primary btn-sm" onclick="App.saveSettings(true)">保存并立即同步</button>
+          </div>
+
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;padding-top:10px;border-top:1px dashed var(--border);">
+            <button class="btn btn-soft btn-xs" onclick="App.exportJson()">⬇️ 导出备份</button>
+            <label class="btn btn-soft btn-xs" style="cursor:pointer;">
+              ⬆️ 导入备份
+              <input type="file" accept=".json" style="display:none" onchange="App.importJson(event)" />
+            </label>
+          </div>
+          <div style="margin-top:8px;text-align:center;">
+            <button class="btn btn-outline btn-xs" style="color:var(--err);border-color:var(--err)" onclick="App.resetAllProgress()">重置全部学习进度</button>
+          </div>
+        </div>
+      </div>
+    `;
+  },
+
+  async saveSettings(doSync) {
+    this.state.settings.startDate = document.getElementById('set-start').value || '2026-12-25';
+    this.state.settings.targetScore = Math.max(150, Math.min(300, parseInt(document.getElementById('set-target').value, 10) || 240));
+    this.state.settings.updatedAt = Date.now();
+    this.state.syncConfig.token = document.getElementById('set-token').value.trim();
+    this.state.syncConfig.gistId = document.getElementById('set-gist').value.trim();
+    this.saveLocal(false);
+    this.closeModal();
+    this.render();
+    if (doSync && this.state.syncConfig.token) {
+      await this.syncGist(true);
+    } else {
+      this.showToast('设置已保存');
+    }
+  },
+
+  resetAllProgress() {
+    if (!confirm('确定清空本地所有做题、错题与已会进度吗？建议先导出备份！')) return;
+    this.state.progress = {};
+    this.state.dailyLogs = {};
+    this.ui.rounds = { politics: null, chinese: null, wrong: null };
+    this.ensureActiveLessons();
+    this.buildRound(this.ui.subject);
+    this.saveLocal();
+    this.closeModal();
+    this.render();
+    this.showToast('已重置进度');
+  },
+
+  closeModal() {
+    const r = document.getElementById('modal-root');
+    if (r) r.innerHTML = '';
+  },
+
+  /* ---------------- GitHub Private Gist Sync ---------------- */
+  setupSyncListeners() {
+    window.addEventListener('online', () => {
+      this.updateHeader();
+      if (this.state.syncConfig.token) this.syncGist(false);
+    });
+    window.addEventListener('offline', () => this.updateHeader());
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && this.state.syncConfig.token && navigator.onLine) {
+        this.syncGist(false);
+      }
+    });
+  },
+
+  scheduleSync() {
+    if (this.syncTimer) clearTimeout(this.syncTimer);
+    this.syncTimer = setTimeout(() => {
+      if (navigator.onLine && this.state.syncConfig.token) {
+        this.syncGist(false);
+      }
+    }, 2000);
+  },
+
+  async syncGist(showMsg) {
+    const token = this.state.syncConfig.token;
+    if (!token || !navigator.onLine) return;
+    const headers = {
+      Accept: 'application/vnd.github+json',
+      Authorization: `Bearer ${token}`
+    };
+    try {
+      let gistId = this.state.syncConfig.gistId;
+      let remote = null;
+      if (!gistId) {
+        const res = await fetch('https://api.github.com/gists?per_page=50', { headers });
+        if (!res.ok) throw new Error('Token 无效或缺少 gist 权限');
+        const list = await res.json();
+        const hit = list.find((g) => g.files && g.files[GIST_FILENAME]);
+        if (hit) gistId = hit.id;
+      }
+      if (gistId) {
+        const r = await fetch(`https://api.github.com/gists/${gistId}`, { headers });
+        if (r.ok) {
+          const g = await r.json();
+          const f = g.files && g.files[GIST_FILENAME];
+          if (f && f.content) remote = JSON.parse(f.content);
+        }
+      }
+      if (remote) {
+        const sc = { ...this.state.syncConfig };
+        this.state = this.mergeState(this.state, remote);
+        this.state.syncConfig = sc;
+      }
+      const payload = {
+        settings: this.state.settings,
+        progress: this.state.progress,
+        dailyLogs: this.state.dailyLogs
+      };
+      const body = JSON.stringify({
+        description: '专升本60天轻冲刺双端同步数据',
+        public: false,
+        files: { [GIST_FILENAME]: { content: JSON.stringify(payload) } }
+      });
+      const pushRes = await fetch(gistId ? `https://api.github.com/gists/${gistId}` : 'https://api.github.com/gists', {
+        method: gistId ? 'PATCH' : 'POST',
+        headers,
+        body
+      });
+      if (!pushRes.ok) throw new Error('推送失败: ' + pushRes.status);
+      const out = await pushRes.json();
+      this.state.syncConfig.gistId = out.id;
+      this.state.syncConfig.lastSyncAt = Date.now();
+      this.state.syncConfig.pendingPush = false;
+      this.saveLocal(false);
+      this.applyTheme();
+      this.render();
+      if (showMsg) this.showToast('☁️ 双端同步成功！');
+    } catch (e) {
+      if (showMsg) alert('同步出错：' + e.message);
+    }
+  },
+
+  exportJson() {
+    const blob = new Blob([JSON.stringify(this.state, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `专升本60天进度备份_${this.todayKey()}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  },
+
+  importJson(ev) {
+    const file = ev.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      try {
+        const inc = JSON.parse(e.target.result);
+        const sc = { ...this.state.syncConfig };
+        this.state = this.mergeState(this.state, inc);
+        this.state.syncConfig = sc;
+        this.saveLocal();
+        this.applyTheme();
+        this.closeModal();
+        this.render();
+        this.showToast('✅ 备份已合并导入！');
+      } catch (_) {
+        alert('文件格式有误');
+      }
+    };
+    reader.readAsText(file);
+  },
+
+  registerSW() {
+    if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+      navigator.serviceWorker.register('./sw.js').catch(() => {});
+    }
+  },
+
+  esc(s) {
+    return String(s ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  },
+  escAttr(s) {
+    return this.esc(s).replace(/'/g, '&#39;');
+  }
+};
+
+window.addEventListener('DOMContentLoaded', () => App.init());
