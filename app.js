@@ -9,8 +9,7 @@ const STORAGE_KEY = 'xj_zsb_60d_state_v1';
 const GIST_FILENAME = 'xj-zsb-60d-sync.json';
 const MASTER_STREAK = 3;
 const ROUND_SIZE = 15;
-const GRADUATE_COOLDOWN_MS = 4 * 60 * 60 * 1000; // 2/3 -> 3/3 需间隔至少 4 小时复测
-const CONS_L1_COOLDOWN_MS = 10 * 60 * 1000;      // 1/3 -> 2/3 建议间隔至少 10 分钟
+const CONS_L1_COOLDOWN_MS = 10 * 60 * 1000;      // 跨课自动回炉建议间隔至少 10 分钟
 
 const App = {
   banks: {
@@ -122,7 +121,7 @@ const App = {
       const sm = inc[k] || {};
       const dm = out[k] || {};
       for (const [id, rec] of Object.entries(sm)) {
-        if (!dm[id] || (rec.updatedAt || 0) >= (dm[id].updatedAt || 0)) {
+        if (!dm[id] || (rec.updatedAt || 0) > (dm[id].updatedAt || 0)) {
           dm[id] = rec;
         }
       }
@@ -555,12 +554,6 @@ const App = {
     let isLessonReview = false;
     let cNew = 0, cWrong = 0, cCons = 0;
 
-    const isCooldownHeld2 = (p) => {
-      if (p.mastered || p.streak !== 2) return false;
-      const anchor = p.streak2At || p.lastSeenAt || 0;
-      return anchor > 0 && (now - anchor) < GRADUATE_COOLDOWN_MS;
-    };
-
     const addTo = (bucket, q, kind, forceVariant = false) => {
       if (!q || pickedIds.has(q.id)) return false;
       pickedIds.add(q.id);
@@ -600,7 +593,7 @@ const App = {
           .filter((q) => {
             if (q.lessonId === activeLid) return false;
             const p = this.getProg(q.id);
-            return p.attempts > 0 && p.wrongCount > 0 && !p.mastered && p.streak < MASTER_STREAK && !isCooldownHeld2(p);
+            return p.attempts > 0 && p.wrongCount > 0 && !p.mastered && p.streak < MASTER_STREAK;
           })
           .sort((a, b) => this.getProg(b.id).wrongCount - this.getProg(a.id).wrongCount);
         for (const q of wrongOther.slice(0, 4).sort(() => Math.random() - 0.5)) {
@@ -613,11 +606,7 @@ const App = {
             if (q.lessonId === activeLid || pickedIds.has(q.id)) return false;
             const p = this.getProg(q.id);
             if (p.attempts <= 0 || p.mastered) return false;
-            if (p.streak === 2) {
-              const anchor = p.streak2At || p.lastSeenAt || 0;
-              return (now - anchor) >= GRADUATE_COOLDOWN_MS;
-            }
-            if (p.streak === 1) {
+            if (p.streak === 1 || p.streak === 2) {
               return (now - (p.lastSeenAt || 0)) >= CONS_L1_COOLDOWN_MS;
             }
             return false;
@@ -656,7 +645,7 @@ const App = {
       index: 0,
       chosenIdx: null,
       answered: false,
-      cooldownHeld: false,
+      justMasteredItem: false,
       correctCount: 0,
       newlyMastered: 0,
       startScore: this.calcOverall().totalScore,
@@ -737,49 +726,35 @@ const App = {
     const ok = idx === item.answerIndex;
     round.answered = true;
     round.chosenIdx = idx;
-    round.cooldownHeld = false;
+    round.justMasteredItem = false;
 
     const now = Date.now();
     const prev = this.getProg(item.qid);
+    const prevStreak = Number(prev.streak) || 0;
     let nextStreak = 0;
     let mastered = false;
-    let streak2At = 0;
     let justMastered = false;
 
     if (ok) {
-      if (prev.mastered) {
+      if (prev.mastered || prevStreak >= MASTER_STREAK) {
         nextStreak = MASTER_STREAK;
         mastered = true;
-        streak2At = prev.streak2At || now;
-      } else if (prev.streak < 2) {
-        nextStreak = prev.streak + 1;
-        mastered = false;
-        streak2At = nextStreak === 2 ? now : 0;
       } else {
-        const anchor = prev.streak2At || prev.lastSeenAt || 0;
-        if (anchor > 0 && (now - anchor) < GRADUATE_COOLDOWN_MS) {
-          nextStreak = 2;
-          mastered = false;
-          streak2At = anchor;
-          round.cooldownHeld = true;
-        } else {
-          nextStreak = MASTER_STREAK;
-          mastered = true;
-          streak2At = anchor || now;
-          justMastered = true;
-        }
+        nextStreak = prevStreak + 1;
+        mastered = nextStreak >= MASTER_STREAK;
+        justMastered = mastered;
       }
     }
 
+    round.justMasteredItem = justMastered;
     this.state.progress[item.qid] = {
       streak: nextStreak,
       mastered,
-      wrongCount: ok ? prev.wrongCount : (prev.wrongCount + 1),
-      attempts: prev.attempts + 1,
-      correct: prev.correct + (ok ? 1 : 0),
+      wrongCount: ok ? (prev.wrongCount || 0) : ((prev.wrongCount || 0) + 1),
+      attempts: (prev.attempts || 0) + 1,
+      correct: (prev.correct || 0) + (ok ? 1 : 0),
       lastVariantIdx: item.variantIdx,
       lastSeenAt: now,
-      streak2At,
       updatedAt: now
     };
 
@@ -803,7 +778,7 @@ const App = {
     round.index++;
     round.answered = false;
     round.chosenIdx = null;
-    round.cooldownHeld = false;
+    round.justMasteredItem = false;
     this.render();
   },
 
@@ -1169,10 +1144,10 @@ const App = {
         ${round.answered ? (() => {
           const isOk = round.chosenIdx === item.answerIndex;
           const statusMsg = isOk
-            ? (p.mastered
-                ? '🎉 已归档到「已会」！'
-                : (round.cooldownHeld
-                    ? '⏳ 已稳在 2/3！隔 4 小时复测再对即归档「已会」'
+            ? (round.justMasteredItem
+                ? '🎉 熟练度 3/3，已归档到「已会」！'
+                : (p.mastered
+                    ? '⭐ 已掌握巩固成功（3/3 已会）'
                     : `熟练度 +1（当前 ${p.streak}/3）`))
             : '已收进错题本，后续会用变式再考你';
           return `
