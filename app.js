@@ -338,25 +338,41 @@ const App = {
 
   getLessonStats(subj, lid) {
     const qs = this.banks[subj].questions.filter((q) => q.lessonId === lid);
-    let mastered = 0, readyCount = 0, wrong = 0;
+    let seen = 0, passed = 0, mastered = 0, readyCount = 0, wrong = 0;
     for (const q of qs) {
       const p = this.getProg(q.id);
+      if (p.attempts > 0) seen++;
       if (p.mastered || p.streak >= MASTER_STREAK) {
         mastered++;
         readyCount++;
+        passed++;
       } else if (p.streak >= 2) {
         readyCount++;
+        passed++;
+      } else if (p.streak >= 1) {
+        passed++;
       } else if (p.wrongCount > 0 && p.streak === 0) {
         wrong++;
       }
     }
+    const total = qs.length;
+    const unpassed = total - passed;
+    const allDone = total > 0 && mastered === total;
+    const allReady = total > 0 && readyCount === total;
+    const allCleared = total > 0 && passed === total;
+    const status = allDone ? 'mastered' : (allCleared ? 'cleared' : (seen > 0 ? 'in_progress' : 'unstarted'));
     return {
-      total: qs.length,
+      total,
+      seen,
+      passed,
+      unpassed,
       mastered,
       readyCount,
       wrong,
-      allDone: qs.length > 0 && mastered === qs.length,
-      allReady: qs.length > 0 && readyCount === qs.length
+      allDone,
+      allReady,
+      allCleared,
+      status
     };
   },
 
@@ -367,12 +383,17 @@ const App = {
       const idx = lessons.findIndex((l) => l.id === afterLessonId);
       if (idx !== -1) startIdx = (idx + 1) % lessons.length;
     }
-    // Prefer first lesson that still has questions below 2/3 (not all waiting on 4h cooldown)
+    // Priority 1: first lesson not yet cleared (still has unseen or active-wrong questions)
+    for (let i = 0; i < lessons.length; i++) {
+      const l = lessons[(startIdx + i) % lessons.length];
+      if (!this.getLessonStats(subj, l.id).allCleared) return l.id;
+    }
+    // Priority 2: first lesson not all ready (>= 2/3)
     for (let i = 0; i < lessons.length; i++) {
       const l = lessons[(startIdx + i) % lessons.length];
       if (!this.getLessonStats(subj, l.id).allReady) return l.id;
     }
-    // Fallback to first unmastered lesson
+    // Priority 3: first unmastered lesson
     for (let i = 0; i < lessons.length; i++) {
       const l = lessons[(startIdx + i) % lessons.length];
       if (!this.getLessonStats(subj, l.id).allDone) return l.id;
@@ -380,9 +401,10 @@ const App = {
     return lessons[startIdx].id;
   },
 
-  rotateLesson() {
+  goToNextLesson() {
     const subj = this.ui.subject;
     const nextId = this.pickNextLessonId(subj, this.ui.activeLessonId[subj]);
+    const nextLesson = this.banks[subj].lessons.find((l) => l.id === nextId);
     this.ui.activeLessonId[subj] = nextId;
     this.ui.lessonCollapsed = false;
     this.ui.showFramework = false;
@@ -390,7 +412,24 @@ const App = {
     this.buildRound(subj);
     window.scrollTo({ top: 0, behavior: 'smooth' });
     this.render();
-    this.showToast('已切换到下一课，先背本组考点再刷题');
+    if (nextLesson) {
+      this.showToast(`已进入下一章：${nextLesson.module} · ${nextLesson.title}`);
+    }
+  },
+
+  redrillCurrentLesson() {
+    const subj = this.ui.subject;
+    this.ui.lessonCollapsed = false;
+    this.ui.showFramework = false;
+    this.ui.wrongModeActive = false;
+    this.buildRound(subj, { forceReview: true });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    this.render();
+    this.showToast('开始重刷本章，变式巩固冲满星！');
+  },
+
+  rotateLesson() {
+    this.goToNextLesson();
   },
 
   selectLesson(lid) {
@@ -501,7 +540,8 @@ const App = {
     };
   },
 
-  buildRound(subj) {
+  buildRound(subj, opts = {}) {
+    const forceReview = !!opts.forceReview;
     const bank = this.banks[subj];
     if (!bank) return;
     const allQs = bank.questions;
@@ -531,74 +571,71 @@ const App = {
       return true;
     };
 
-    // 1. Current lesson unmastered & non-cooldown pool in NATURAL lesson order
+    // 1. Current lesson unpassed pool in NATURAL lesson order (active-wrong -> unseen)
     const lessonAll = allQs.filter((q) => q.lessonId === activeLid);
-    const activeLessonPool = lessonAll.filter((q) => {
+    const unpassedWrong = lessonAll.filter((q) => {
       const p = this.getProg(q.id);
-      return !p.mastered && !isCooldownHeld2(p);
+      return !p.mastered && p.wrongCount > 0 && p.streak === 0;
     });
-    // Order: wrong-in-this-lesson -> unseen-in-this-lesson (natural order) -> streak 1/due 2 in this lesson
-    const orderedLessonPool = [
-      ...activeLessonPool.filter((q) => {
-        const p = this.getProg(q.id);
-        return p.wrongCount > 0 && p.streak === 0;
-      }),
-      ...activeLessonPool.filter((q) => this.getProg(q.id).attempts === 0),
-      ...activeLessonPool.filter((q) => {
-        const p = this.getProg(q.id);
-        return p.attempts > 0 && !(p.wrongCount > 0 && p.streak === 0);
-      })
-    ];
+    const unpassedUnseen = lessonAll.filter((q) => this.getProg(q.id).attempts === 0);
+    const unpassedPool = [...unpassedWrong, ...unpassedUnseen];
 
-    // 2. Tail throwbacks: STRICTLY already-studied (attempts > 0) items from OTHER lessons (never unseen!)
-    if (this.ui.mixReviewed && orderedLessonPool.length > 0) {
-      const wrongOther = allQs
-        .filter((q) => {
-          if (q.lessonId === activeLid) return false;
-          const p = this.getProg(q.id);
-          return p.attempts > 0 && p.wrongCount > 0 && !p.mastered && p.streak < MASTER_STREAK && !isCooldownHeld2(p);
-        })
-        .sort((a, b) => this.getProg(b.id).wrongCount - this.getProg(a.id).wrongCount);
-      for (const q of wrongOther.slice(0, 4).sort(() => Math.random() - 0.5)) {
-        if (tailMixItems.length >= 2) break;
-        addTo(tailMixItems, q, 'wrong', true);
-      }
-
-      const consOther = allQs
-        .filter((q) => {
-          if (q.lessonId === activeLid || pickedIds.has(q.id)) return false;
-          const p = this.getProg(q.id);
-          if (p.attempts <= 0 || p.mastered) return false;
-          if (p.streak === 2) {
-            const anchor = p.streak2At || p.lastSeenAt || 0;
-            return (now - anchor) >= GRADUATE_COOLDOWN_MS;
-          }
-          if (p.streak === 1) {
-            return (now - (p.lastSeenAt || 0)) >= CONS_L1_COOLDOWN_MS;
-          }
-          return false;
-        })
-        .sort((a, b) => this.getProg(a.id).lastSeenAt - this.getProg(b.id).lastSeenAt);
-      for (const q of consOther) {
-        if (tailMixItems.length >= 3) break;
-        addTo(tailMixItems, q, 'cons', true);
-      }
-    }
-
-    // 3. Fill front strictly from ACTIVE lesson only (zero cross-lesson unseen leakage!)
-    const lessonCap = Math.max(0, ROUND_SIZE - tailMixItems.length);
-    for (const q of orderedLessonPool) {
-      if (frontLessonItems.length >= lessonCap) break;
-      const p = this.getProg(q.id);
-      const kind = p.attempts === 0 ? 'new' : (p.wrongCount > 0 && p.streak === 0 ? 'wrong' : 'cons');
-      addTo(frontLessonItems, q, kind, kind !== 'new');
-    }
-
-    // 4. If active lesson is all mastered or in cooldown, review ONLY this lesson's own items
-    if (frontLessonItems.length === 0) {
+    if (forceReview || unpassedPool.length === 0) {
+      // Explicit redrill or already-cleared chapter: review ONLY this lesson's own questions
       isLessonReview = true;
-      for (const q of lessonAll.slice(0, ROUND_SIZE)) {
+      const reviewPool = [...lessonAll].sort((a, b) => {
+        const pa = this.getProg(a.id), pb = this.getProg(b.id);
+        const ma = pa.mastered ? 1 : 0, mb = pb.mastered ? 1 : 0;
+        if (ma !== mb) return ma - mb;
+        if (pa.streak !== pb.streak) return pa.streak - pb.streak;
+        return (pa.lastSeenAt || 0) - (pb.lastSeenAt || 0);
+      });
+      for (const q of reviewPool.slice(0, ROUND_SIZE)) {
         addTo(frontLessonItems, q, 'cons', true);
+      }
+    } else {
+      // 2. Tail throwbacks: STRICTLY already-studied (attempts > 0) items from OTHER lessons (never unseen!)
+      if (this.ui.mixReviewed) {
+        const wrongOther = allQs
+          .filter((q) => {
+            if (q.lessonId === activeLid) return false;
+            const p = this.getProg(q.id);
+            return p.attempts > 0 && p.wrongCount > 0 && !p.mastered && p.streak < MASTER_STREAK && !isCooldownHeld2(p);
+          })
+          .sort((a, b) => this.getProg(b.id).wrongCount - this.getProg(a.id).wrongCount);
+        for (const q of wrongOther.slice(0, 4).sort(() => Math.random() - 0.5)) {
+          if (tailMixItems.length >= 2) break;
+          addTo(tailMixItems, q, 'wrong', true);
+        }
+
+        const consOther = allQs
+          .filter((q) => {
+            if (q.lessonId === activeLid || pickedIds.has(q.id)) return false;
+            const p = this.getProg(q.id);
+            if (p.attempts <= 0 || p.mastered) return false;
+            if (p.streak === 2) {
+              const anchor = p.streak2At || p.lastSeenAt || 0;
+              return (now - anchor) >= GRADUATE_COOLDOWN_MS;
+            }
+            if (p.streak === 1) {
+              return (now - (p.lastSeenAt || 0)) >= CONS_L1_COOLDOWN_MS;
+            }
+            return false;
+          })
+          .sort((a, b) => this.getProg(a.id).lastSeenAt - this.getProg(b.id).lastSeenAt);
+        for (const q of consOther) {
+          if (tailMixItems.length >= 3) break;
+          addTo(tailMixItems, q, 'cons', true);
+        }
+      }
+
+      // 3. Fill front strictly from ACTIVE lesson unpassed pool (zero cross-lesson unseen leakage!)
+      const lessonCap = Math.max(0, ROUND_SIZE - tailMixItems.length);
+      for (const q of unpassedPool) {
+        if (frontLessonItems.length >= lessonCap) break;
+        const p = this.getProg(q.id);
+        const kind = p.attempts === 0 ? 'new' : 'wrong';
+        addTo(frontLessonItems, q, kind, kind !== 'new');
       }
     }
 
@@ -767,13 +804,6 @@ const App = {
     round.answered = false;
     round.chosenIdx = null;
     round.cooldownHeld = false;
-    // Auto-rotate lesson if active lesson is all mastered or all waiting at >= 2/3 cooldown
-    if (!round.isWrongRound && round.index >= round.items.length) {
-      const st = this.getLessonStats(this.ui.subject, this.ui.activeLessonId[this.ui.subject]);
-      if (st.allDone || st.allReady) {
-        this.ui.activeLessonId[this.ui.subject] = this.pickNextLessonId(this.ui.subject, this.ui.activeLessonId[this.ui.subject]);
-      }
-    }
     this.render();
   },
 
@@ -782,8 +812,9 @@ const App = {
       this.ui.wrongModeActive = false;
     }
     const st = this.getLessonStats(this.ui.subject, this.ui.activeLessonId[this.ui.subject]);
-    if (st.allDone || st.allReady) {
-      this.ui.activeLessonId[this.ui.subject] = this.pickNextLessonId(this.ui.subject, this.ui.activeLessonId[this.ui.subject]);
+    if (st.allDone || st.allCleared) {
+      this.goToNextLesson();
+      return;
     }
     this.ui.lessonCollapsed = false;
     this.ui.showFramework = false;
@@ -869,7 +900,7 @@ const App = {
       if (stage === 'quiz' && this.ui.lessonCollapsed) {
         html += `
           <div class="card compact-lesson-bar">
-            <div class="compact-lesson-title">📖 ${this.esc(lesson.module)} · ${this.esc(lesson.title)}</div>
+            <div class="compact-lesson-title">${round?.isLessonReview ? '🔁 重刷中 · ' : ''}📖 ${this.esc(lesson.module)} · ${this.esc(lesson.title)}</div>
             <div class="lesson-actions">
               <button class="btn btn-outline btn-xs" onclick="App.ui.lessonCollapsed=false;App.render()">偷看本组重点 ▾</button>
               <button class="btn btn-soft btn-xs" onclick="App.openLessonPicker()">选课</button>
@@ -878,14 +909,22 @@ const App = {
           </div>
         `;
       } else {
+        const statusPillsHtml = lst.allDone
+          ? `<span class="pill pill-gold">🏆 已满星通关 ${lst.mastered}/${lst.total}</span>`
+          : (lst.allCleared
+              ? `<span class="pill pill-ok">✅ 已过关 ${lst.passed}/${lst.total}</span><span class="pill">已会 ${lst.mastered}/${lst.total}</span>`
+              : (lst.seen > 0
+                  ? `<span class="pill pill-ok">过关 ${lst.passed}/${lst.total}</span>`
+                  : `<span class="pill">共 ${lst.total} 题</span>`));
+        const hasOtherLesson = bank.lessons.length > 1;
         html += `
           <div class="card ${this.ui.onlyHighlights ? 'only-hl' : ''}">
             <div class="lesson-head">
               <div class="lesson-head-main">
                 <div class="flex-gap">
                   <span class="pill ${subj === 'politics' ? 'pill-blue' : 'pill-teal'}">${this.esc(lesson.module)}</span>
-                  <span class="pill ${lst.allDone ? 'pill-gold' : 'pill-ok'}">已会 ${lst.mastered}/${lst.total}</span>
-                  <span class="pill pill-blue">${stage === 'study' ? '步骤 1/2 · 先背考点' : '步骤 2/2 · 刷题中'}</span>
+                  ${statusPillsHtml}
+                  <span class="pill pill-blue">${stage === 'study' ? (round?.isLessonReview ? '重刷巩固' : '步骤 1/2 · 先背考点') : '步骤 2/2 · 刷题中'}</span>
                 </div>
                 <h2 class="lesson-title">${this.esc(lesson.title)}</h2>
               </div>
@@ -894,6 +933,13 @@ const App = {
                 <button class="btn btn-soft btn-xs" onclick="App.rotateLesson()">换一节</button>
               </div>
             </div>
+
+            ${round?.isLessonReview && stage === 'study' ? `
+              <div class="chapter-status-banner ${lst.allDone ? 'is-mastered' : 'is-cleared'}">
+                <div class="row-main">${lst.allDone ? '🏆 本章已满星通关！当前为「重刷巩固」模式，随时可跳去其他章节。' : `✅ 本章全部题目已刷过关（已会 ${lst.mastered}/${lst.total}），当前为「重刷巩固」模式，变式再对即可冲满星！`}</div>
+                ${hasOtherLesson ? `<button class="btn btn-primary btn-xs" onclick="App.goToNextLesson()">跳下一章 →</button>` : ''}
+              </div>
+            ` : ''}
 
             <div class="flex-gap" style="margin-bottom:8px;">
               <button class="btn ${this.ui.onlyHighlights ? 'btn-primary' : 'btn-outline'} btn-xs" onclick="App.ui.onlyHighlights=!App.ui.onlyHighlights;App.render()">
@@ -934,24 +980,37 @@ const App = {
       }
 
       if (stage === 'study' && round && round.items.length) {
-        const mixNote = round.comp.cMix > 0
-          ? ` + 已学错题/巩固回炉 <strong>${round.comp.cMix}</strong> 题（绝不考未学新课）`
-          : `（100% 紧扣上方刚背内容）`;
-        html += `
-          <div class="card study-cta-card">
-            <div class="row-between" style="flex-wrap:wrap;margin-bottom:10px;">
-              <div style="font-size:13px;color:var(--muted);flex:1;min-width:180px;">
-                本组共 <strong style="color:var(--text)">${round.items.length}</strong> 题：本课考点 <strong style="color:var(--text)">${round.comp.cLesson}</strong> 题${mixNote}
+        if (round.isLessonReview) {
+          html += `
+            <div class="card study-cta-card">
+              <div style="font-size:13px;color:var(--muted);margin-bottom:10px;">
+                重刷巩固模式 · 本章共 <strong style="color:var(--text)">${round.items.length}</strong> 题（自动切换变式与乱序）
               </div>
-              <button class="btn ${this.ui.mixReviewed ? 'btn-soft' : 'btn-outline'} btn-xs" onclick="App.toggleMixReviewed()">
-                ${this.ui.mixReviewed ? '✓ 穿插已学错题/巩固' : '仅刷本课（不穿插旧题）'}
+              <button class="btn ${subj === 'chinese' ? 'btn-chi' : 'btn-primary'} btn-block" style="padding:14px;font-size:15.5px;" onclick="App.startQuizStage()">
+                🔁 开始重刷本章这 ${round.items.length} 题 →
               </button>
             </div>
-            <button class="btn ${subj === 'chinese' ? 'btn-chi' : 'btn-primary'} btn-block" style="padding:14px;font-size:15.5px;" onclick="App.startQuizStage()">
-              🚀 我背完了，开始刷这 ${round.items.length} 题 →
-            </button>
-          </div>
-        `;
+          `;
+        } else {
+          const mixNote = round.comp.cMix > 0
+            ? ` + 已学错题/巩固回炉 <strong>${round.comp.cMix}</strong> 题（绝不考未学新课）`
+            : `（100% 紧扣上方刚背内容）`;
+          html += `
+            <div class="card study-cta-card">
+              <div class="row-between" style="flex-wrap:wrap;margin-bottom:10px;">
+                <div style="font-size:13px;color:var(--muted);flex:1;min-width:180px;">
+                  本组共 <strong style="color:var(--text)">${round.items.length}</strong> 题：本课考点 <strong style="color:var(--text)">${round.comp.cLesson}</strong> 题${mixNote}
+                </div>
+                <button class="btn ${this.ui.mixReviewed ? 'btn-soft' : 'btn-outline'} btn-xs" onclick="App.toggleMixReviewed()">
+                  ${this.ui.mixReviewed ? '✓ 穿插已学错题/巩固' : '仅刷本课（不穿插旧题）'}
+                </button>
+              </div>
+              <button class="btn ${subj === 'chinese' ? 'btn-chi' : 'btn-primary'} btn-block" style="padding:14px;font-size:15.5px;" onclick="App.startQuizStage()">
+                🚀 我背完了，开始刷这 ${round.items.length} 题 →
+              </button>
+            </div>
+          `;
+        }
         return html;
       }
     } else {
@@ -975,38 +1034,78 @@ const App = {
 
     // Finished state
     if (round.index >= round.items.length) {
+      const subj = this.ui.subject;
+      const bank = this.banks[subj];
       const acc = Math.round((round.correctCount / round.items.length) * 100);
       const endScore = this.calcOverall().totalScore;
       const delta = endScore - (round.startScore || endScore);
-      let nextHint = '';
-      let nextBtnLabel = '再来一组 →';
       if (!round.isWrongRound) {
-        const lid = this.ui.activeLessonId[this.ui.subject];
-        const st = this.getLessonStats(this.ui.subject, lid);
-        const remain = Math.max(0, st.total - st.readyCount);
-        if (st.allDone || st.allReady) {
-          nextHint = '🎉 本课已全部达标，将自动进入下一课！';
-          nextBtnLabel = '学习下一课 →';
-        } else {
-          nextHint = `本课还有 ${remain} 题待巩固/未学，下一组继续先背再刷。`;
-          nextBtnLabel = '继续背本课下一组 →';
+        const lid = round.lessonId || this.ui.activeLessonId[subj];
+        const st = this.getLessonStats(subj, lid);
+        if (st.allDone || st.allCleared) {
+          const nextId = this.pickNextLessonId(subj, lid);
+          const nextLesson = bank.lessons.find((l) => l.id === nextId);
+          const allSubjCleared = bank.lessons.every((l) => this.getLessonStats(subj, l.id).allCleared);
+          const heading = st.allDone ? '🏆 本章已满星通关！' : '🎉 本章已全部过关！';
+          const hint = allSubjCleared
+            ? `🎊 本科全部 ${bank.lessons.length} 章都已刷过关！继续重刷变式冲击满星「已会」！`
+            : `本章 ${st.passed}/${st.total} 题已全部过关（已会 ${st.mastered}/${st.total}）。下一章：${nextLesson.module} · ${nextLesson.title}`;
+          return `
+            <div class="card" style="text-align:center;padding:26px 16px;">
+              <div style="font-size:44px;margin-bottom:6px;">${st.allDone ? '🏆' : '🎉'}</div>
+              <h3 style="margin:0 0 6px;font-size:18px;">${heading}</h3>
+              <div style="font-size:13.5px;color:var(--muted);margin-bottom:8px;">
+                本组答对 <strong style="color:var(--text)">${round.correctCount} / ${round.items.length}</strong>（${acc}%）
+                · 新点亮已会 <strong style="color:var(--warn)">${round.newlyMastered}</strong> 题
+              </div>
+              <div style="font-size:12.5px;color:var(--muted);margin-bottom:12px;">${this.esc(hint)}</div>
+              <div class="score-delta-pill">
+                预估总分：${endScore}/300 ${delta > 0 ? `(本组 +${delta} 分!)` : ''}
+              </div>
+              <button class="btn ${subj === 'chinese' ? 'btn-chi' : 'btn-primary'} btn-block" style="margin-bottom:10px;padding:13px;" onclick="App.goToNextLesson()">
+                🚀 进入下一章：${this.esc(nextLesson.module)} →
+              </button>
+              <div class="form-grid-2" style="gap:10px;">
+                <button class="btn btn-outline btn-sm" onclick="App.redrillCurrentLesson()">🔁 重刷本章巩固</button>
+                <button class="btn btn-outline btn-sm" onclick="App.switchTab('review')">去复习页看星图</button>
+              </div>
+            </div>
+          `;
         }
+        const hint = `本章进度：已过关 ${st.passed}/${st.total} 题，还剩 ${st.unpassed} 题${st.wrong ? `（含 ${st.wrong} 道错题）` : ''}待过关。`;
+        return `
+          <div class="card" style="text-align:center;padding:26px 16px;">
+            <div style="font-size:44px;margin-bottom:6px;">${acc >= 80 ? '🎉' : '💪'}</div>
+            <h3 style="margin:0 0 6px;font-size:18px;">本组 ${round.items.length} 题打卡完成！</h3>
+            <div style="font-size:13.5px;color:var(--muted);margin-bottom:10px;">
+              答对 <strong style="color:var(--text)">${round.correctCount} / ${round.items.length}</strong>（${acc}%）
+              · 新点亮已会 <strong style="color:var(--warn)">${round.newlyMastered}</strong> 题
+            </div>
+            <div style="font-size:12.5px;color:var(--muted);margin-bottom:12px;">${this.esc(hint)}</div>
+            <div class="score-delta-pill">
+              预估总分：${endScore}/300 ${delta > 0 ? `(本组 +${delta} 分!)` : ''}
+            </div>
+            <div class="form-grid-2" style="gap:10px;">
+              <button class="btn btn-outline" onclick="App.switchTab('review')">去复习页看星图</button>
+              <button class="btn ${subj === 'chinese' ? 'btn-chi' : 'btn-primary'}" onclick="App.startAnotherRound()">继续通关本章下一组 →</button>
+            </div>
+          </div>
+        `;
       }
       return `
         <div class="card" style="text-align:center;padding:26px 16px;">
           <div style="font-size:44px;margin-bottom:6px;">${acc >= 80 ? '🎉' : '💪'}</div>
-          <h3 style="margin:0 0 6px;font-size:18px;">${round.isWrongRound ? '错题回炉完成！' : `本组 ${round.items.length} 题打卡完成！`}</h3>
-          <div style="font-size:13.5px;color:var(--muted);margin-bottom:10px;">
+          <h3 style="margin:0 0 6px;font-size:18px;">错题回炉完成！</h3>
+          <div style="font-size:13.5px;color:var(--muted);margin-bottom:12px;">
             答对 <strong style="color:var(--text)">${round.correctCount} / ${round.items.length}</strong>（${acc}%）
             · 新点亮已会 <strong style="color:var(--warn)">${round.newlyMastered}</strong> 题
           </div>
-          ${nextHint ? `<div style="font-size:12.5px;color:var(--muted);margin-bottom:12px;">${nextHint}</div>` : ''}
           <div class="score-delta-pill">
             预估总分：${endScore}/300 ${delta > 0 ? `(本组 +${delta} 分!)` : ''}
           </div>
           <div class="form-grid-2" style="gap:10px;">
             <button class="btn btn-outline" onclick="App.switchTab('review')">去复习页看星图</button>
-            <button class="btn ${this.ui.subject === 'chinese' ? 'btn-chi' : 'btn-primary'}" onclick="App.startAnotherRound()">${nextBtnLabel}</button>
+            <button class="btn ${subj === 'chinese' ? 'btn-chi' : 'btn-primary'}" onclick="App.startAnotherRound()">再来一组 →</button>
           </div>
         </div>
       `;
@@ -1307,6 +1406,11 @@ const App = {
   openLessonPicker() {
     const subj = this.ui.subject;
     const bank = this.banks[subj];
+    const statsList = bank.lessons.map((l) => this.getLessonStats(subj, l.id));
+    const clearedCount = statsList.filter((s) => s.allCleared).length;
+    const masteredCount = statsList.filter((s) => s.allDone).length;
+    const totalLessons = bank.lessons.length;
+    const sumPct = Math.round((clearedCount / Math.max(1, totalLessons)) * 100);
     const root = document.getElementById('modal-root');
     root.innerHTML = `
       <div class="modal-backdrop" onclick="if(event.target===this)App.closeModal()">
@@ -1315,16 +1419,44 @@ const App = {
             <h3 class="modal-title">选择${bank.title}微课单元</h3>
             <button class="btn btn-outline btn-xs" onclick="App.closeModal()">关闭</button>
           </div>
-          ${bank.lessons.map((l) => {
-            const st = this.getLessonStats(subj, l.id);
+          <div class="picker-summary">
+            <div class="row-between" style="font-size:12.5px;color:var(--muted);">
+              <span>已刷过关 <strong style="color:var(--text)">${clearedCount} / ${totalLessons}</strong> 章 · 满星通关 <strong style="color:var(--warn)">${masteredCount}</strong> 章</span>
+              <span style="font-weight:700;color:var(--text)">${sumPct}%</span>
+            </div>
+            <div class="mini-bar-track"><div class="mini-bar-fill" style="width:${sumPct}%"></div></div>
+          </div>
+          ${bank.lessons.map((l, idx) => {
+            const st = statsList[idx];
             const active = l.id === this.ui.activeLessonId[subj];
+            const pct = Math.round((st.passed / Math.max(1, st.total)) * 100);
+            const prefix = st.allDone ? '🏆 ' : (st.allCleared ? '✅ ' : (st.seen > 0 ? '📖 ' : ''));
+            const sub = st.allDone
+              ? `已满星通关 · ${st.mastered}/${st.total} 题已会 · 点击可重刷`
+              : (st.allCleared
+                  ? `已刷过关 ${st.passed}/${st.total} · 已会 ${st.mastered}/${st.total} · 点击可重刷`
+                  : (st.seen > 0
+                      ? `已过关 ${st.passed}/${st.total} 题${st.wrong ? ` · 错题 ${st.wrong}` : ''} · 已会 ${st.mastered}/${st.total}`
+                      : `共 ${st.total} 题 · 未开始`));
+            const pillHtml = st.allDone
+              ? `<span class="pill pill-gold">🏆 已通关${active ? '·当前' : ''}</span>`
+              : (st.allCleared
+                  ? `<span class="pill pill-ok">✅ 已过关${active ? '·当前' : ''}</span>`
+                  : (active
+                      ? `<span class="pill pill-blue">当前学习</span>`
+                      : (st.seen > 0
+                          ? `<span class="pill pill-warn">进行中</span>`
+                          : `<span class="pill">开始学</span>`)));
+            const rowCls = `lesson-pick-item ${active ? 'active' : ''} ${st.allDone ? 'is-mastered' : (st.allCleared ? 'is-cleared' : '')}`;
+            const barCls = st.allDone ? 'is-gold' : (st.allCleared ? 'is-ok' : '');
             return `
-              <div onclick="App.selectLesson('${l.id}')" class="lesson-pick-item ${active ? 'active' : ''}">
+              <div onclick="App.selectLesson('${l.id}')" class="${rowCls}">
                 <div class="row-main">
-                  <div style="font-weight:700;font-size:14px;">${this.esc(l.module)} · ${this.esc(l.title)}</div>
-                  <div style="font-size:12px;color:var(--muted);">已会 ${st.mastered}/${st.total} 题 ${st.wrong ? `· 错题 ${st.wrong}` : ''}</div>
+                  <div style="font-weight:700;font-size:14px;">${prefix}${this.esc(l.module)} · ${this.esc(l.title)}</div>
+                  <div style="font-size:12px;color:var(--muted);">${sub}</div>
+                  <div class="mini-bar-track"><div class="mini-bar-fill ${barCls}" style="width:${pct}%"></div></div>
                 </div>
-                <span class="pill ${st.allDone ? 'pill-gold' : (active ? 'pill-blue' : '')}">${st.allDone ? '★ 通关' : (active ? '当前' : '切换')}</span>
+                ${pillHtml}
               </div>
             `;
           }).join('')}
