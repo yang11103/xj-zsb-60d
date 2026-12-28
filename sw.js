@@ -1,4 +1,4 @@
-const CACHE_NAME = 'xj-zsb-60d-v3';
+const CACHE_NAME = 'xj-zsb-60d-v4';
 const ASSETS = [
   './',
   './index.html',

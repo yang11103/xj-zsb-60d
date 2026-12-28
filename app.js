@@ -46,7 +46,9 @@ const App = {
     activeLessonId: { politics: null, chinese: null },
     lessonCollapsed: false,
     onlyHighlights: false,
-    // Current inline 15-question round per subject (or wrong-book round)
+    mixReviewed: true,
+    showFramework: false,
+    // Current inline round per subject (or wrong-book round)
     rounds: {
       politics: null,
       chinese: null,
@@ -383,19 +385,44 @@ const App = {
     const nextId = this.pickNextLessonId(subj, this.ui.activeLessonId[subj]);
     this.ui.activeLessonId[subj] = nextId;
     this.ui.lessonCollapsed = false;
+    this.ui.showFramework = false;
     this.ui.wrongModeActive = false;
     this.buildRound(subj);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
     this.render();
-    this.showToast('已切换到下一组微课与对应 15 题');
+    this.showToast('已切换到下一课，先背本组考点再刷题');
   },
 
   selectLesson(lid) {
     const subj = this.ui.subject;
     this.ui.activeLessonId[subj] = lid;
     this.ui.lessonCollapsed = false;
+    this.ui.showFramework = false;
     this.ui.wrongModeActive = false;
     this.buildRound(subj);
     this.closeModal();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    this.render();
+  },
+
+  startQuizStage() {
+    const round = this.getActiveRound();
+    if (!round) return;
+    round.stage = 'quiz';
+    this.ui.lessonCollapsed = true;
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    this.render();
+  },
+
+  toggleMixReviewed() {
+    this.ui.mixReviewed = !this.ui.mixReviewed;
+    this.buildRound(this.ui.subject);
+    this.render();
+    this.showToast(this.ui.mixReviewed ? '已开启：末尾穿插已学错题/巩固' : '已切换为：仅刷本课（不穿插旧题）');
+  },
+
+  toggleFramework() {
+    this.ui.showFramework = !this.ui.showFramework;
     this.render();
   },
 
@@ -469,7 +496,8 @@ const App = {
       tip: chosen.tip,
       tag: chosen.tag,
       isVariant: chosen.isVariant,
-      variantIdx: chosen.variantIdx
+      variantIdx: chosen.variantIdx,
+      studyPoint: baseQ.studyPoint || null
     };
   },
 
@@ -478,10 +506,13 @@ const App = {
     if (!bank) return;
     const allQs = bank.questions;
     const activeLid = this.ui.activeLessonId[subj];
+    const lessonObj = bank.lessons.find((l) => l.id === activeLid);
+    const lessonTitle = lessonObj ? lessonObj.title : bank.title;
     const now = Date.now();
     const pickedIds = new Set();
     const frontLessonItems = [];
     const tailMixItems = [];
+    let isLessonReview = false;
     let cNew = 0, cWrong = 0, cCons = 0;
 
     const isCooldownHeld2 = (p) => {
@@ -500,91 +531,90 @@ const App = {
       return true;
     };
 
-    // 1. Active lesson questions FIRST (趁热打铁先刷上方微课对应题！)
-    const activeLessonPool = allQs
-      .filter((q) => {
-        if (q.lessonId !== activeLid) return false;
-        const p = this.getProg(q.id);
-        return !p.mastered && !isCooldownHeld2(p);
-      })
-      .sort(() => Math.random() - 0.5);
-    for (const q of activeLessonPool) {
-      if (frontLessonItems.length >= 10) break;
+    // 1. Current lesson unmastered & non-cooldown pool in NATURAL lesson order
+    const lessonAll = allQs.filter((q) => q.lessonId === activeLid);
+    const activeLessonPool = lessonAll.filter((q) => {
       const p = this.getProg(q.id);
-      const kind = p.attempts === 0 ? 'new' : (p.wrongCount > 0 && p.streak === 0 ? 'wrong' : 'cons');
-      addTo(frontLessonItems, q, kind, kind !== 'new');
-    }
-
-    // 2. Up to 3 Wrong-book throwbacks (highest wrongCount first, placed in tail)
-    const wrongPool = allQs
-      .filter((q) => {
-        if (pickedIds.has(q.id)) return false;
+      return !p.mastered && !isCooldownHeld2(p);
+    });
+    // Order: wrong-in-this-lesson -> unseen-in-this-lesson (natural order) -> streak 1/due 2 in this lesson
+    const orderedLessonPool = [
+      ...activeLessonPool.filter((q) => {
         const p = this.getProg(q.id);
-        return p.wrongCount > 0 && !p.mastered && p.streak < MASTER_STREAK && !isCooldownHeld2(p);
-      })
-      .sort((a, b) => this.getProg(b.id).wrongCount - this.getProg(a.id).wrongCount);
-    for (const q of wrongPool.slice(0, 5).sort(() => Math.random() - 0.5)) {
-      if (cWrong >= 3 || (frontLessonItems.length + tailMixItems.length) >= ROUND_SIZE) break;
-      addTo(tailMixItems, q, 'wrong', true);
-    }
-
-    // 3. Up to 3 Consolidation throwbacks (due after cooldown)
-    const consPool = allQs
-      .filter((q) => {
-        if (pickedIds.has(q.id)) return false;
+        return p.wrongCount > 0 && p.streak === 0;
+      }),
+      ...activeLessonPool.filter((q) => this.getProg(q.id).attempts === 0),
+      ...activeLessonPool.filter((q) => {
         const p = this.getProg(q.id);
-        if (p.mastered) return false;
-        if (p.streak === 2) {
-          const anchor = p.streak2At || p.lastSeenAt || 0;
-          return (now - anchor) >= GRADUATE_COOLDOWN_MS;
-        }
-        if (p.streak === 1) {
-          return (now - (p.lastSeenAt || 0)) >= CONS_L1_COOLDOWN_MS;
-        }
-        return false;
+        return p.attempts > 0 && !(p.wrongCount > 0 && p.streak === 0);
       })
-      .sort((a, b) => this.getProg(a.id).lastSeenAt - this.getProg(b.id).lastSeenAt);
-    for (const q of consPool) {
-      if (cCons >= 3 || (frontLessonItems.length + tailMixItems.length) >= ROUND_SIZE) break;
-      addTo(tailMixItems, q, 'cons', true);
-    }
+    ];
 
-    // 4. Fill remaining with unmastered questions from active lesson first, then other lessons
-    const overflowSame = allQs
-      .filter((q) => q.lessonId === activeLid && !pickedIds.has(q.id) && !this.getProg(q.id).mastered && !isCooldownHeld2(this.getProg(q.id)))
-      .sort(() => Math.random() - 0.5);
-    for (const q of overflowSame) {
-      if ((frontLessonItems.length + tailMixItems.length) >= ROUND_SIZE) break;
-      const p = this.getProg(q.id);
-      const kind = p.attempts === 0 ? 'new' : (p.wrongCount > 0 && p.streak === 0 ? 'wrong' : 'cons');
-      addTo(frontLessonItems, q, kind, kind !== 'new');
-    }
+    // 2. Tail throwbacks: STRICTLY already-studied (attempts > 0) items from OTHER lessons (never unseen!)
+    if (this.ui.mixReviewed && orderedLessonPool.length > 0) {
+      const wrongOther = allQs
+        .filter((q) => {
+          if (q.lessonId === activeLid) return false;
+          const p = this.getProg(q.id);
+          return p.attempts > 0 && p.wrongCount > 0 && !p.mastered && p.streak < MASTER_STREAK && !isCooldownHeld2(p);
+        })
+        .sort((a, b) => this.getProg(b.id).wrongCount - this.getProg(a.id).wrongCount);
+      for (const q of wrongOther.slice(0, 4).sort(() => Math.random() - 0.5)) {
+        if (tailMixItems.length >= 2) break;
+        addTo(tailMixItems, q, 'wrong', true);
+      }
 
-    const otherUnmastered = allQs
-      .filter((q) => !pickedIds.has(q.id) && !this.getProg(q.id).mastered && !isCooldownHeld2(this.getProg(q.id)))
-      .sort((a, b) => this.getProg(a.id).attempts - this.getProg(b.id).attempts);
-    for (const q of otherUnmastered) {
-      if ((frontLessonItems.length + tailMixItems.length) >= ROUND_SIZE) break;
-      addTo(tailMixItems, q, 'new', false);
-    }
-
-    // 5. Fallback: cooldown-held unmastered or mastered items so round stays full
-    if ((frontLessonItems.length + tailMixItems.length) < ROUND_SIZE) {
-      const rest = allQs.filter((q) => !pickedIds.has(q.id)).sort(() => Math.random() - 0.5);
-      for (const q of rest) {
-        if ((frontLessonItems.length + tailMixItems.length) >= ROUND_SIZE) break;
+      const consOther = allQs
+        .filter((q) => {
+          if (q.lessonId === activeLid || pickedIds.has(q.id)) return false;
+          const p = this.getProg(q.id);
+          if (p.attempts <= 0 || p.mastered) return false;
+          if (p.streak === 2) {
+            const anchor = p.streak2At || p.lastSeenAt || 0;
+            return (now - anchor) >= GRADUATE_COOLDOWN_MS;
+          }
+          if (p.streak === 1) {
+            return (now - (p.lastSeenAt || 0)) >= CONS_L1_COOLDOWN_MS;
+          }
+          return false;
+        })
+        .sort((a, b) => this.getProg(a.id).lastSeenAt - this.getProg(b.id).lastSeenAt);
+      for (const q of consOther) {
+        if (tailMixItems.length >= 3) break;
         addTo(tailMixItems, q, 'cons', true);
       }
     }
 
-    // Shuffle within each bucket so active lesson ALWAYS comes first!
-    frontLessonItems.sort(() => Math.random() - 0.5);
+    // 3. Fill front strictly from ACTIVE lesson only (zero cross-lesson unseen leakage!)
+    const lessonCap = Math.max(0, ROUND_SIZE - tailMixItems.length);
+    for (const q of orderedLessonPool) {
+      if (frontLessonItems.length >= lessonCap) break;
+      const p = this.getProg(q.id);
+      const kind = p.attempts === 0 ? 'new' : (p.wrongCount > 0 && p.streak === 0 ? 'wrong' : 'cons');
+      addTo(frontLessonItems, q, kind, kind !== 'new');
+    }
+
+    // 4. If active lesson is all mastered or in cooldown, review ONLY this lesson's own items
+    if (frontLessonItems.length === 0) {
+      isLessonReview = true;
+      for (const q of lessonAll.slice(0, ROUND_SIZE)) {
+        addTo(frontLessonItems, q, 'cons', true);
+      }
+    }
+
+    // Keep natural order for Step 1 study notes, shuffle quiz order within current lesson
+    const studyItems = [...frontLessonItems];
+    const shuffledFront = [...frontLessonItems].sort(() => Math.random() - 0.5);
     tailMixItems.sort(() => Math.random() - 0.5);
-    const pickedItems = [...frontLessonItems, ...tailMixItems];
+    const pickedItems = [...shuffledFront, ...tailMixItems];
 
     this.ui.rounds[subj] = {
-      title: `当日 ${bank.title} 15 题`,
+      title: `${lessonTitle} · 本组 ${pickedItems.length} 题`,
+      lessonId: activeLid,
       isWrongRound: false,
+      isLessonReview,
+      stage: 'study', // 'study' (先背本组考点) -> 'quiz' (开始刷这组题)
+      studyItems,
       items: pickedItems,
       index: 0,
       chosenIdx: null,
@@ -593,7 +623,7 @@ const App = {
       correctCount: 0,
       newlyMastered: 0,
       startScore: this.calcOverall().totalScore,
-      comp: { cNew, cWrong, cCons }
+      comp: { cLesson: frontLessonItems.length, cMix: tailMixItems.length, cNew, cWrong, cCons }
     };
   },
 
@@ -609,6 +639,8 @@ const App = {
     this.ui.rounds.wrong = {
       title: singleQid ? '单题变式重练' : `错题专项回炉（${qs.length}题）`,
       isWrongRound: true,
+      stage: 'quiz',
+      studyItems: [],
       items: qs.map((q) => ({ ...this.makeDisplayItem(q, true), kind: 'wrong' })),
       index: 0,
       chosenIdx: null,
@@ -753,6 +785,8 @@ const App = {
     if (st.allDone || st.allReady) {
       this.ui.activeLessonId[this.ui.subject] = this.pickNextLessonId(this.ui.subject, this.ui.activeLessonId[this.ui.subject]);
     }
+    this.ui.lessonCollapsed = false;
+    this.ui.showFramework = false;
     this.buildRound(this.ui.subject);
     window.scrollTo({ top: 0, behavior: 'smooth' });
     this.render();
@@ -823,47 +857,103 @@ const App = {
 
     // Micro-Lesson Card (hidden only in wrong-book single focus mode)
     if (!isWrong) {
-      html += `
-        <div class="card ${this.ui.onlyHighlights ? 'only-hl' : ''}">
-          <div class="lesson-head">
-            <div class="lesson-head-main">
-              <div class="flex-gap">
-                <span class="pill ${subj === 'politics' ? 'pill-blue' : 'pill-teal'}">${this.esc(lesson.module)}</span>
-                <span class="pill ${lst.allDone ? 'pill-gold' : 'pill-ok'}">已会 ${lst.mastered}/${lst.total}</span>
-                ${ov.todayCount > 0 ? `<span class="pill">今日已刷 ${ov.todayCount} 题</span>` : ''}
-              </div>
-              <h2 class="lesson-title">${this.esc(lesson.title)}</h2>
-            </div>
+      const stage = round?.stage || 'study';
+      const studyList = (round && round.studyItems && round.studyItems.length)
+        ? round.studyItems.map((it) => it.studyPoint).filter(Boolean)
+        : lesson.points;
+      const hasMacroFramework = (subj === 'politics' || lesson.id === 'chi-aw1' || lesson.id === 'chi-real25') && lesson.points && lesson.points.length > 0;
+      const renderStudyRows = () => studyList.map((pt, idx) =>
+        `<div class="point-row ${subj === 'chinese' ? 'chi' : ''}"><span class="point-num">${idx + 1}</span>${this.renderSemanticText(pt)}</div>`
+      ).join('');
+
+      if (stage === 'quiz' && this.ui.lessonCollapsed) {
+        html += `
+          <div class="card compact-lesson-bar">
+            <div class="compact-lesson-title">📖 ${this.esc(lesson.module)} · ${this.esc(lesson.title)}</div>
             <div class="lesson-actions">
+              <button class="btn btn-outline btn-xs" onclick="App.ui.lessonCollapsed=false;App.render()">偷看本组重点 ▾</button>
               <button class="btn btn-soft btn-xs" onclick="App.openLessonPicker()">选课</button>
               <button class="btn btn-soft btn-xs" onclick="App.rotateLesson()">换一节</button>
             </div>
           </div>
+        `;
+      } else {
+        html += `
+          <div class="card ${this.ui.onlyHighlights ? 'only-hl' : ''}">
+            <div class="lesson-head">
+              <div class="lesson-head-main">
+                <div class="flex-gap">
+                  <span class="pill ${subj === 'politics' ? 'pill-blue' : 'pill-teal'}">${this.esc(lesson.module)}</span>
+                  <span class="pill ${lst.allDone ? 'pill-gold' : 'pill-ok'}">已会 ${lst.mastered}/${lst.total}</span>
+                  <span class="pill pill-blue">${stage === 'study' ? '步骤 1/2 · 先背考点' : '步骤 2/2 · 刷题中'}</span>
+                </div>
+                <h2 class="lesson-title">${this.esc(lesson.title)}</h2>
+              </div>
+              <div class="lesson-actions">
+                <button class="btn btn-soft btn-xs" onclick="App.openLessonPicker()">选课</button>
+                <button class="btn btn-soft btn-xs" onclick="App.rotateLesson()">换一节</button>
+              </div>
+            </div>
 
-          <div class="flex-gap" style="margin-bottom:8px;">
-            <button class="btn ${this.ui.onlyHighlights ? 'btn-primary' : 'btn-outline'} btn-xs" onclick="App.ui.onlyHighlights=!App.ui.onlyHighlights;App.render()">
-              ${this.ui.onlyHighlights ? '✓ 只看重点' : '只看重点'}
-            </button>
-            <button class="btn btn-outline btn-xs" onclick="App.ui.lessonCollapsed=!App.ui.lessonCollapsed;App.render()">
-              ${this.ui.lessonCollapsed ? '展开学习内容 ▾' : '收起背题 ▴'}
-            </button>
-          </div>
+            <div class="flex-gap" style="margin-bottom:8px;">
+              <button class="btn ${this.ui.onlyHighlights ? 'btn-primary' : 'btn-outline'} btn-xs" onclick="App.ui.onlyHighlights=!App.ui.onlyHighlights;App.render()">
+                ${this.ui.onlyHighlights ? '✓ 只看重点' : '只看重点'}
+              </button>
+              ${hasMacroFramework ? `
+                <button class="btn ${this.ui.showFramework ? 'btn-primary' : 'btn-outline'} btn-xs" onclick="App.toggleFramework()">
+                  ${this.ui.showFramework ? '收起本课框架 ▴' : `本课框架 (${lesson.points.length})`}
+                </button>
+              ` : ''}
+              ${stage === 'quiz' ? `
+                <button class="btn btn-outline btn-xs" onclick="App.ui.lessonCollapsed=true;App.render()">收起重点 ▴</button>
+              ` : ''}
+            </div>
 
-          ${this.ui.lessonCollapsed ? '' : `
             <div class="legend-strip">
               <span class="hl-b">蓝·核心题眼</span>
               <span class="hl-r">红·易错陷阱</span>
               <span class="hl-y">黄·时间数字</span>
               <span class="hl-g">绿·秒记口诀</span>
             </div>
+
+            ${hasMacroFramework && this.ui.showFramework ? `
+              <div class="study-section-label">🗂 本课知识框架速览</div>
+              <div class="point-list">
+                ${lesson.points.map((pt) => `<div class="point-row ${subj === 'chinese' ? 'chi' : ''}">${this.renderSemanticText(pt)}</div>`).join('')}
+              </div>
+            ` : ''}
+
+            <div class="study-section-label">📌 ${round?.isLessonReview ? '本课复习考点' : '本组必背考点'}（共 ${studyList.length} 条，与下方考题 100% 一一对应）</div>
             <div class="point-list">
-              ${lesson.points.map((pt) => `<div class="point-row ${subj === 'chinese' ? 'chi' : ''}">${this.renderSemanticText(pt)}</div>`).join('')}
+              ${renderStudyRows()}
             </div>
             ${lesson.mnemonic ? `<div class="mini-box mnemonic">💡 秒记口诀：${this.esc(lesson.mnemonic)}</div>` : ''}
             ${lesson.pitfall ? `<div class="mini-box pitfall">⚠️ 避坑提醒：${this.esc(lesson.pitfall)}</div>` : ''}
-          `}
-        </div>
-      `;
+          </div>
+        `;
+      }
+
+      if (stage === 'study' && round && round.items.length) {
+        const mixNote = round.comp.cMix > 0
+          ? ` + 已学错题/巩固回炉 <strong>${round.comp.cMix}</strong> 题（绝不考未学新课）`
+          : `（100% 紧扣上方刚背内容）`;
+        html += `
+          <div class="card study-cta-card">
+            <div class="row-between" style="flex-wrap:wrap;margin-bottom:10px;">
+              <div style="font-size:13px;color:var(--muted);flex:1;min-width:180px;">
+                本组共 <strong style="color:var(--text)">${round.items.length}</strong> 题：本课考点 <strong style="color:var(--text)">${round.comp.cLesson}</strong> 题${mixNote}
+              </div>
+              <button class="btn ${this.ui.mixReviewed ? 'btn-soft' : 'btn-outline'} btn-xs" onclick="App.toggleMixReviewed()">
+                ${this.ui.mixReviewed ? '✓ 穿插已学错题/巩固' : '仅刷本课（不穿插旧题）'}
+              </button>
+            </div>
+            <button class="btn ${subj === 'chinese' ? 'btn-chi' : 'btn-primary'} btn-block" style="padding:14px;font-size:15.5px;" onclick="App.startQuizStage()">
+              🚀 我背完了，开始刷这 ${round.items.length} 题 →
+            </button>
+          </div>
+        `;
+        return html;
+      }
     } else {
       html += `
         <div class="card" style="padding:10px 14px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
@@ -873,7 +963,7 @@ const App = {
       `;
     }
 
-    // Inline 15-Question Drill Card (right below study content!)
+    // Inline Quiz Card (shown after tapping "我背完了，开始刷这 N 题" or in wrong-book drill)
     html += this.renderInlineRound(round);
     return html;
   },
@@ -888,20 +978,35 @@ const App = {
       const acc = Math.round((round.correctCount / round.items.length) * 100);
       const endScore = this.calcOverall().totalScore;
       const delta = endScore - (round.startScore || endScore);
+      let nextHint = '';
+      let nextBtnLabel = '再来一组 →';
+      if (!round.isWrongRound) {
+        const lid = this.ui.activeLessonId[this.ui.subject];
+        const st = this.getLessonStats(this.ui.subject, lid);
+        const remain = Math.max(0, st.total - st.readyCount);
+        if (st.allDone || st.allReady) {
+          nextHint = '🎉 本课已全部达标，将自动进入下一课！';
+          nextBtnLabel = '学习下一课 →';
+        } else {
+          nextHint = `本课还有 ${remain} 题待巩固/未学，下一组继续先背再刷。`;
+          nextBtnLabel = '继续背本课下一组 →';
+        }
+      }
       return `
         <div class="card" style="text-align:center;padding:26px 16px;">
           <div style="font-size:44px;margin-bottom:6px;">${acc >= 80 ? '🎉' : '💪'}</div>
-          <h3 style="margin:0 0 6px;font-size:18px;">${round.isWrongRound ? '错题回炉完成！' : '本组 15 题打卡完成！'}</h3>
-          <div style="font-size:13.5px;color:var(--muted);margin-bottom:14px;">
+          <h3 style="margin:0 0 6px;font-size:18px;">${round.isWrongRound ? '错题回炉完成！' : `本组 ${round.items.length} 题打卡完成！`}</h3>
+          <div style="font-size:13.5px;color:var(--muted);margin-bottom:10px;">
             答对 <strong style="color:var(--text)">${round.correctCount} / ${round.items.length}</strong>（${acc}%）
             · 新点亮已会 <strong style="color:var(--warn)">${round.newlyMastered}</strong> 题
           </div>
+          ${nextHint ? `<div style="font-size:12.5px;color:var(--muted);margin-bottom:12px;">${nextHint}</div>` : ''}
           <div class="score-delta-pill">
             预估总分：${endScore}/300 ${delta > 0 ? `(本组 +${delta} 分!)` : ''}
           </div>
           <div class="form-grid-2" style="gap:10px;">
             <button class="btn btn-outline" onclick="App.switchTab('review')">去复习页看星图</button>
-            <button class="btn ${this.ui.subject === 'chinese' ? 'btn-chi' : 'btn-primary'}" onclick="App.startAnotherRound()">再刷 15 题 →</button>
+            <button class="btn ${this.ui.subject === 'chinese' ? 'btn-chi' : 'btn-primary'}" onclick="App.startAnotherRound()">${nextBtnLabel}</button>
           </div>
         </div>
       `;
@@ -940,7 +1045,7 @@ const App = {
         <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
         ${!round.isWrongRound && round.index === 0 ? `
           <div style="font-size:11.5px;color:var(--muted);margin-top:6px;">
-            本组配比：新题 ${round.comp.cNew} · 错题回炉 ${round.comp.cWrong} · 巩固 ${round.comp.cCons}（选项每次自动乱序）
+            本组配比：本课 ${round.comp.cLesson} 题${round.comp.cMix > 0 ? ` · 已学回炉 ${round.comp.cMix} 题` : '（全部来自刚背考点）'}（选项每次自动乱序）
           </div>
         ` : ''}
 
