@@ -1020,3 +1020,60 @@ input[type="date"].input::-webkit-datetime-edit {
 }
 .row-main { min-width: 0; flex: 1; }
 .flex-gap { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+
+/* Standalone 50-Question Mastered Summary Cards */
+.summary-subj-btn {
+  width: 100%;
+  min-width: 0;
+  text-align: left;
+  font-family: inherit;
+  border-radius: 14px;
+  padding: 12px;
+  border: 1.5px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  cursor: pointer;
+  transition: transform 0.08s ease, border-color 0.15s ease;
+}
+.summary-subj-btn:active:not(:disabled) { transform: scale(0.985); }
+.summary-subj-btn.pol:not(:disabled) {
+  border-color: var(--pol);
+  background: var(--primary-soft);
+}
+.summary-subj-btn.pol:not(:disabled) .s-sum-top { color: var(--pol); }
+.summary-subj-btn.chi:not(:disabled) {
+  border-color: var(--chi);
+  background: var(--chi-soft);
+}
+.summary-subj-btn.chi:not(:disabled) .s-sum-top { color: var(--chi); }
+.summary-subj-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.s-sum-top {
+  font-size: 14.5px;
+  font-weight: 800;
+  white-space: nowrap;
+}
+.s-sum-sub {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.35;
+}
+.summary-resume-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 12px;
+  font-weight: 700;
+  margin-bottom: 10px;
+}

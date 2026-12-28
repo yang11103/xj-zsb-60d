@@ -9,6 +9,7 @@ const STORAGE_KEY = 'xj_zsb_60d_state_v1';
 const GIST_FILENAME = 'xj-zsb-60d-sync.json';
 const MASTER_STREAK = 3;
 const ROUND_SIZE = 15;
+const SUMMARY_ROUND_SIZE = 50;
 const CONS_L1_COOLDOWN_MS = 10 * 60 * 1000;      // 跨课自动回炉建议间隔至少 10 分钟
 
 const App = {
@@ -51,9 +52,11 @@ const App = {
     rounds: {
       politics: null,
       chinese: null,
-      wrong: null
+      wrong: null,
+      summary: null
     },
     wrongModeActive: false,
+    summaryModeActive: false,
     showArchived: false,
     wrongFilterSubj: 'all', // 'all' | 'politics' | 'chinese'
     matrixOpen: false,
@@ -314,7 +317,10 @@ const App = {
 
   switchTab(tab) {
     this.ui.tab = tab;
-    if (tab === 'learn') this.ui.wrongModeActive = false;
+    if (tab === 'learn') {
+      this.ui.wrongModeActive = false;
+      this.ui.summaryModeActive = false;
+    }
     document.querySelectorAll('.tab-btn').forEach((b) => {
       b.classList.toggle('active', b.dataset.tab === tab);
     });
@@ -408,6 +414,7 @@ const App = {
     this.ui.lessonCollapsed = false;
     this.ui.showFramework = false;
     this.ui.wrongModeActive = false;
+    this.ui.summaryModeActive = false;
     this.buildRound(subj);
     window.scrollTo({ top: 0, behavior: 'smooth' });
     this.render();
@@ -421,6 +428,7 @@ const App = {
     this.ui.lessonCollapsed = false;
     this.ui.showFramework = false;
     this.ui.wrongModeActive = false;
+    this.ui.summaryModeActive = false;
     this.buildRound(subj, { forceReview: true });
     window.scrollTo({ top: 0, behavior: 'smooth' });
     this.render();
@@ -437,6 +445,7 @@ const App = {
     this.ui.lessonCollapsed = false;
     this.ui.showFramework = false;
     this.ui.wrongModeActive = false;
+    this.ui.summaryModeActive = false;
     this.buildRound(subj);
     this.closeModal();
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -467,6 +476,7 @@ const App = {
   switchSubject(subj) {
     this.ui.subject = subj;
     this.ui.wrongModeActive = false;
+    this.ui.summaryModeActive = false;
     this.ensureRound(subj);
     this.render();
   },
@@ -537,6 +547,156 @@ const App = {
       variantIdx: chosen.variantIdx,
       studyPoint: baseQ.studyPoint || null
     };
+  },
+
+  makeDisplayItemWithForm(baseQ, formIdx = -1) {
+    const variants = baseQ.variants || [];
+    let chosen = {
+      stem: baseQ.stem,
+      options: baseQ.options,
+      answerIndex: baseQ.answerIndex,
+      tip: baseQ.tip,
+      tag: baseQ.tag || '原题',
+      isVariant: false,
+      variantIdx: -1
+    };
+    if (formIdx >= 0 && formIdx < variants.length) {
+      const v = variants[formIdx];
+      chosen = {
+        stem: v.stem,
+        options: v.options,
+        answerIndex: v.answerIndex,
+        tip: v.tip || baseQ.tip,
+        tag: v.tag || '变式',
+        isVariant: true,
+        variantIdx: formIdx
+      };
+    }
+    const order = chosen.options.map((_, i) => i);
+    if (chosen.options.length > 2) {
+      for (let i = order.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [order[i], order[j]] = [order[j], order[i]];
+      }
+    }
+    const shuffledOptions = order.map((idx) => chosen.options[idx]);
+    const newAnsIdx = order.indexOf(chosen.answerIndex);
+    return {
+      qid: baseQ.id,
+      subject: this.qIndex[baseQ.id]?.subject || this.ui.subject,
+      lessonId: baseQ.lessonId,
+      module: this.qIndex[baseQ.id]?.module || '',
+      source: baseQ.source || '',
+      aiGenerated: !!baseQ.aiGenerated,
+      stem: chosen.stem,
+      options: shuffledOptions,
+      answerIndex: newAnsIdx,
+      tip: chosen.tip,
+      tag: chosen.tag,
+      isVariant: chosen.isVariant,
+      variantIdx: chosen.variantIdx,
+      studyPoint: baseQ.studyPoint || null,
+      kind: 'summary'
+    };
+  },
+
+  getMasteredPool(subj) {
+    const bank = this.banks[subj];
+    if (!bank || !bank.questions) return [];
+    return bank.questions.filter((q) => {
+      const p = this.state.progress[q.id];
+      return !!(p && (p.mastered || p.streak >= MASTER_STREAK));
+    });
+  },
+
+  startSummaryRound(subj) {
+    const bank = this.banks[subj];
+    if (!bank) return;
+    const pool = this.getMasteredPool(subj);
+    if (!pool.length) {
+      this.showToast(`「${bank.title}」还没有已会题目，连对 3 次自动解锁！`);
+      return;
+    }
+    const shuffleCopy = (arr) => {
+      const out = [...arr];
+      for (let i = out.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [out[i], out[j]] = [out[j], out[i]];
+      }
+      return out;
+    };
+
+    const items = [];
+    if (pool.length >= SUMMARY_ROUND_SIZE) {
+      const picked = shuffleCopy(pool).slice(0, SUMMARY_ROUND_SIZE);
+      for (const q of picked) {
+        items.push({ ...this.makeDisplayItem(q, true), kind: 'summary' });
+      }
+    } else {
+      let waveIdx = 0;
+      while (items.length < SUMMARY_ROUND_SIZE) {
+        const wave = shuffleCopy(pool);
+        if (wave.length >= 2 && items.length > 0 && wave[0].id === items[items.length - 1].qid) {
+          [wave[0], wave[1]] = [wave[1], wave[0]];
+        }
+        for (const q of wave) {
+          if (items.length >= SUMMARY_ROUND_SIZE) break;
+          const vLen = (q.variants || []).length;
+          const slot = (waveIdx + (vLen > 0 ? 1 : 0)) % (vLen + 1);
+          const formIdx = slot === 0 ? -1 : (slot - 1);
+          items.push(this.makeDisplayItemWithForm(q, formIdx));
+        }
+        waveIdx++;
+      }
+    }
+
+    this.ui.rounds.summary = {
+      title: `${bank.title}已会小结（${SUMMARY_ROUND_SIZE}题）`,
+      subject: subj,
+      subjectTitle: bank.title,
+      poolSize: pool.length,
+      isWrongRound: false,
+      isSummaryRound: true,
+      stage: 'quiz',
+      studyItems: [],
+      items,
+      index: 0,
+      chosenIdx: null,
+      answered: false,
+      justMasteredItem: false,
+      correctCount: 0,
+      forgotCount: 0,
+      newlyMastered: 0,
+      startScore: this.calcOverall().totalScore,
+      comp: { cLesson: 0, cMix: 0, cNew: 0, cWrong: 0, cCons: items.length }
+    };
+    this.ui.summaryModeActive = true;
+    this.ui.wrongModeActive = false;
+    this.ui.tab = 'learn';
+    document.querySelectorAll('.tab-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.tab === 'learn');
+    });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    this.render();
+  },
+
+  resumeSummaryRound() {
+    const r = this.ui.rounds.summary;
+    if (!r || r.index >= r.items.length) return;
+    this.ui.summaryModeActive = true;
+    this.ui.wrongModeActive = false;
+    this.ui.tab = 'learn';
+    document.querySelectorAll('.tab-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.tab === 'learn');
+    });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+    this.render();
+  },
+
+  exitSpecialRoundToReview() {
+    this.ui.wrongModeActive = false;
+    this.ui.summaryModeActive = false;
+    this.switchTab('review');
   },
 
   buildRound(subj, opts = {}) {
@@ -678,6 +838,7 @@ const App = {
     };
     this.ui.tab = 'learn';
     this.ui.wrongModeActive = true;
+    this.ui.summaryModeActive = false;
     document.querySelectorAll('.tab-btn').forEach((b) => {
       b.classList.toggle('active', b.dataset.tab === 'learn');
     });
@@ -715,6 +876,7 @@ const App = {
 
   /* ---------------- Answering & 3-Level Mastery Update ---------------- */
   getActiveRound() {
+    if (this.ui.summaryModeActive && this.ui.rounds.summary) return this.ui.rounds.summary;
     if (this.ui.wrongModeActive && this.ui.rounds.wrong) return this.ui.rounds.wrong;
     return this.ui.rounds[this.ui.subject];
   },
@@ -763,6 +925,7 @@ const App = {
     this.state.dailyLogs[tk] = { count: curLog.count + 1, updatedAt: now };
 
     if (ok) round.correctCount++;
+    else if (round.isSummaryRound) round.forgotCount = (round.forgotCount || 0) + 1;
     if (justMastered) {
       round.newlyMastered++;
       this.showToast('🎉 已点亮归档进「已会」星图！');
@@ -843,6 +1006,8 @@ const App = {
     const subj = this.ui.subject;
     const bank = this.banks[subj];
     const isWrong = this.ui.wrongModeActive;
+    const isSummary = this.ui.summaryModeActive;
+    const isSpecial = isWrong || isSummary;
     const lesson = bank.lessons.find((l) => l.id === this.ui.activeLessonId[subj]) || bank.lessons[0];
     const lst = this.getLessonStats(subj, lesson.id);
     const round = this.getActiveRound();
@@ -850,19 +1015,19 @@ const App = {
     // Subject Switcher (top)
     let html = `
       <div class="subj-switch">
-        <button class="subj-btn pol ${!isWrong && subj === 'politics' ? 'active' : ''}" onclick="App.switchSubject('politics')">
+        <button class="subj-btn pol ${!isSpecial && subj === 'politics' ? 'active' : ''}" onclick="App.switchSubject('politics')">
           <div class="s-top"><span>🚩 政治</span><span>${ov.pol.score}/150分</span></div>
           <div class="s-sub">已会 ${ov.pol.mastered}/${ov.pol.total} 题 · 错题 ${ov.pol.wrong}</div>
         </button>
-        <button class="subj-btn chi ${!isWrong && subj === 'chinese' ? 'active' : ''}" onclick="App.switchSubject('chinese')">
+        <button class="subj-btn chi ${!isSpecial && subj === 'chinese' ? 'active' : ''}" onclick="App.switchSubject('chinese')">
           <div class="s-top"><span>📚 语文</span><span>${ov.chi.score}/150分</span></div>
           <div class="s-sub">已会 ${ov.chi.mastered}/${ov.chi.total} 题 · 错题 ${ov.chi.wrong}</div>
         </button>
       </div>
     `;
 
-    // Micro-Lesson Card (hidden only in wrong-book single focus mode)
-    if (!isWrong) {
+    // Micro-Lesson Card (hidden only in wrong-book or summary focus mode)
+    if (!isSpecial) {
       const stage = round?.stage || 'study';
       const studyList = (round && round.studyItems && round.studyItems.length)
         ? round.studyItems.map((it) => it.studyPoint).filter(Boolean)
@@ -988,11 +1153,24 @@ const App = {
         }
         return html;
       }
+    } else if (isSummary) {
+      const poolNote = round.poolSize < SUMMARY_ROUND_SIZE
+        ? `已会题池 ${round.poolSize} 题（变式/重复补齐 ${SUMMARY_ROUND_SIZE} 题）`
+        : `已会题池 ${round.poolSize} 题（随机抽 ${SUMMARY_ROUND_SIZE} 题）`;
+      html += `
+        <div class="card" style="padding:10px 14px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <div style="min-width:0;flex:1;">
+            <div style="font-weight:800;font-size:14px;color:var(--primary);">⚡ 正在进行：${this.esc(round.title)}</div>
+            <div style="font-size:11.5px;color:var(--muted);">${poolNote}</div>
+          </div>
+          <button class="btn btn-outline btn-xs" onclick="App.exitSpecialRoundToReview()">返回复习页</button>
+        </div>
+      `;
     } else {
       html += `
         <div class="card" style="padding:10px 14px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
           <span style="font-weight:800;font-size:14px;color:var(--err);min-width:0;flex:1;">📕 正在进行：${this.esc(round.title)}</span>
-          <button class="btn btn-outline btn-xs" onclick="App.ui.wrongModeActive=false;App.switchTab('review')">返回复习页</button>
+          <button class="btn btn-outline btn-xs" onclick="App.exitSpecialRoundToReview()">返回复习页</button>
         </div>
       `;
     }
@@ -1014,6 +1192,25 @@ const App = {
       const acc = Math.round((round.correctCount / round.items.length) * 100);
       const endScore = this.calcOverall().totalScore;
       const delta = endScore - (round.startScore || endScore);
+      if (round.isSummaryRound) {
+        return `
+          <div class="card" style="text-align:center;padding:26px 16px;">
+            <div style="font-size:44px;margin-bottom:6px;">${acc >= 85 ? '🏆' : '💪'}</div>
+            <h3 style="margin:0 0 6px;font-size:18px;">${this.esc(round.subjectTitle)}已会小结 ${round.items.length} 题完成！</h3>
+            <div style="font-size:13.5px;color:var(--muted);margin-bottom:10px;">
+              答对 <strong style="color:var(--text)">${round.correctCount} / ${round.items.length}</strong>（${acc}%）
+              · 查出遗忘回炉 <strong style="color:var(--err)">${round.forgotCount || 0}</strong> 题
+            </div>
+            <div class="score-delta-pill">
+              预估总分：${endScore}/300 ${delta > 0 ? `(本组 +${delta} 分!)` : ''}
+            </div>
+            <div class="form-grid-2" style="gap:10px;">
+              <button class="btn btn-outline" onclick="App.exitSpecialRoundToReview()">返回复习页</button>
+              <button class="btn ${round.subject === 'chinese' ? 'btn-chi' : 'btn-primary'}" onclick="App.startSummaryRound('${round.subject}')">🔁 再随机抽 50 题</button>
+            </div>
+          </div>
+        `;
+      }
       if (!round.isWrongRound) {
         const lid = round.lessonId || this.ui.activeLessonId[subj];
         const st = this.getLessonStats(subj, lid);
@@ -1098,9 +1295,11 @@ const App = {
       return '<span class="m-dot"></span>';
     }).join('');
 
-    const kindPill = item.kind === 'wrong'
-      ? `<span class="pill pill-err">🔁 错题回炉</span>`
-      : (item.kind === 'cons' ? `<span class="pill pill-warn">⚡ 巩固抽考</span>` : `<span class="pill pill-ok">新学考点</span>`);
+    const kindPill = item.kind === 'summary'
+      ? `<span class="pill pill-gold">⭐ 已会小结</span>`
+      : (item.kind === 'wrong'
+          ? `<span class="pill pill-err">🔁 错题回炉</span>`
+          : (item.kind === 'cons' ? `<span class="pill pill-warn">⚡ 巩固抽考</span>` : `<span class="pill pill-ok">新学考点</span>`));
 
     return `
       <div class="card">
@@ -1149,7 +1348,9 @@ const App = {
                 : (p.mastered
                     ? '⭐ 已掌握巩固成功（3/3 已会）'
                     : `熟练度 +1（当前 ${p.streak}/3）`))
-            : '已收进错题本，后续会用变式再考你';
+            : (round.isSummaryRound
+                ? '⚠️ 遗忘预警：已重新放回错题本，后续继续变式巩固'
+                : '已收进错题本，后续会用变式再考你');
           return `
             <div class="feedback-box ${isOk ? 'ok' : 'err'}">
               <div class="fb-title" style="color:${isOk ? 'var(--ok)' : 'var(--err)'}">
@@ -1235,6 +1436,44 @@ const App = {
           </div>
         </div>
       </div>
+
+      <!-- Standalone 50-Question Mastered Summary Mode (Politics & Chinese Separated) -->
+      ${(() => {
+        const polM = ov.pol.mastered;
+        const chiM = ov.chi.mastered;
+        const sr = this.ui.rounds.summary;
+        const hasResume = sr && sr.index < sr.items.length;
+        const polSub = polM === 0
+          ? '暂无已会题（连对3次解锁）'
+          : (polM < SUMMARY_ROUND_SIZE ? `已会 ${polM} 题 · 变式凑满50题` : `已会 ${polM} 题 · 随机抽50题`);
+        const chiSub = chiM === 0
+          ? '暂无已会题（连对3次解锁）'
+          : (chiM < SUMMARY_ROUND_SIZE ? `已会 ${chiM} 题 · 变式凑满50题` : `已会 ${chiM} 题 · 随机抽50题`);
+        return `
+          <div class="card">
+            <div style="margin-bottom:10px;">
+              <div style="font-size:15.5px;font-weight:800;">⚡ 已会小结（随机 50 题）</div>
+              <div style="font-size:12px;color:var(--muted);">仅从实时「已会」题库抽题，绝不含未会题；不足 50 题自动用变式补齐</div>
+            </div>
+            ${hasResume ? `
+              <div class="summary-resume-bar">
+                <span style="min-width:0;flex:1;">进行中：${this.esc(sr.title)}（第 ${sr.index + 1}/${sr.items.length} 题）</span>
+                <button class="btn btn-primary btn-xs" onclick="App.resumeSummaryRound()">继续刷 →</button>
+              </div>
+            ` : ''}
+            <div class="form-grid-2" style="gap:10px;">
+              <button class="summary-subj-btn pol" ${polM === 0 ? 'disabled' : ''} onclick="App.startSummaryRound('politics')">
+                <div class="s-sum-top">🚩 政治 50 题</div>
+                <div class="s-sum-sub">${polSub}</div>
+              </button>
+              <button class="summary-subj-btn chi" ${chiM === 0 ? 'disabled' : ''} onclick="App.startSummaryRound('chinese')">
+                <div class="s-sum-top">📚 语文 50 题</div>
+                <div class="s-sum-sub">${chiSub}</div>
+              </button>
+            </div>
+          </div>
+        `;
+      })()}
 
       <!-- Visualized Mastery Star Matrix Entry Card -->
       <div class="card" style="cursor:pointer;" onclick="App.ui.matrixOpen=true;App.render()">
@@ -1523,7 +1762,9 @@ const App = {
     if (!confirm('确定清空本地所有做题、错题与已会进度吗？建议先导出备份！')) return;
     this.state.progress = {};
     this.state.dailyLogs = {};
-    this.ui.rounds = { politics: null, chinese: null, wrong: null };
+    this.ui.rounds = { politics: null, chinese: null, wrong: null, summary: null };
+    this.ui.wrongModeActive = false;
+    this.ui.summaryModeActive = false;
     this.ensureActiveLessons();
     this.buildRound(this.ui.subject);
     this.saveLocal();
